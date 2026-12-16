@@ -259,7 +259,7 @@ non-directory bind target, unwritable remount, missing layer, missing fork
 binary, two fork mounts) and compare Go's and C++'s exit code and single slog
 line exactly, as the existing table at `mount_worker_test.cpp:140-172` does.
 
-## Status after `projiso3`
+## Status after `projiso4`
 
 Landed:
 
@@ -270,20 +270,26 @@ Landed:
   builds Go's minimal root (`pivot()` layout, sources, binds, resolver,
   devpts/proc symlinks, worker-binary bind, `pivot_root`, old-root detach,
   read-only root); 2 Go-recorded layout rows with 55 lines.
-- this item (`projiso3`): post-pivot re-exec in `cpp/core/mount_worker.cpp` and
-  `cpp/control_main.cpp`: `run_project_build` starts `build-exec-gate` in the
-  build's user/mount namespace on a gate pipe and execs `nsenter` into the
-  child's mount namespace; `mount_worker_wait` (`mount-worker-wait`) writes the
-  gate byte, forwards termination signals, reaps the build and kills the rest
-  of the PID namespace. Layout rows extended with the `mount-ns same` line
+- `projiso3` (`9b8c176`): post-pivot re-exec in `cpp/core/mount_worker.cpp`
+  and `cpp/control_main.cpp`: `run_project_build` starts `build-exec-gate` in
+  the build's user/mount namespace on a gate pipe and execs `nsenter` into the
+  child's mount namespace; `mount_worker_wait` (`mount-worker-wait`) writes
+  the gate byte, forwards termination signals, reaps the build and kills the
+  rest of the PID namespace. Layout rows extended with the `mount-ns same` line
   (57 lines total); 7 Go-recorded `wait` refusal rows.
+- item 7 (`projiso4`): fork layers and the post-pivot fork helper:
+  `open_fork_files` maps lowerdir/upperdir/workdir options to
+  `/.overlayfs-pipeline/layers/<index>` (upper/work bound by common parent),
+  `apply_minimal_root` binds `/dev/fuse` when `fork_device` and binds the fork
+  binary and layers before `pivot_root`, `mount_fork_files` makes the target
+  shared, runs `fork-mount-helper` in a copied mount namespace, emits
+  `vfolder-mounted`, privatises, detaches `/dev/fuse`, the fork binary and all
+  layers, and checks FUSE statfs; `fork_mount_helper` execs the bound fork.
+  Go-recorded `layout-fork-helper` row (9 lines, fork probe) and Go-vs-C++
+  fork folder/error/helper-refusal tests.
 
 Remaining:
 
-- item 7: fork layers and the post-pivot fork helper (`forkmount.go:113-200`,
-  `main.go:978-1013`): deferred `openForkFiles`, `ForkDevice`/`ForkLayers`/
-  `ForkBinary` binds and detach, `fork-mount-helper` dispatch, `MS_SHARED`/
-  `MS_PRIVATE` and FUSE statfs check with its Go-refusal tests.
 - item 8: differential table of the remaining Go error texts (pivot/open/bind/
   nsenter/gate/helper rows in `MountWorker.IsolationStepErrorsMatchGo`).
 - last: remove the R23 `cmd_run` refusal (`commands.cpp:3912-3914`), let

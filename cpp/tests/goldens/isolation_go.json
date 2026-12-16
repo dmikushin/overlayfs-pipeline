@@ -911,6 +911,50 @@
     ]
   },
   {
+    "name": "layout-fork-helper",
+    "validation": "",
+    "payload": {
+      "covers": [],
+      "exposes": [
+        {
+          "dir": "/dev/shm/isolation-golden/fork/view",
+          "writable": true
+        }
+      ],
+      "network": false,
+      "forbidden": [],
+      "minimal_root": true
+    },
+    "probe_args": [
+      "/dev/shm/isolation-golden/fork/view"
+    ],
+    "root_layout": [
+      "view-type\tfuse",
+      "view-files\t. .. hello ",
+      "view-hello\tfrom-lower",
+      "view-added\tnew",
+      "dev-fuse\tregular empty file\t600",
+      "fork-bin\tregular empty file\t500",
+      "layers-dir\tdirectory\t700",
+      "layer0\tdirectory\t700",
+      "mount-ns\tsame"
+    ],
+    "mounts": [
+      {
+        "Type": "fuse-overlayfs-fork",
+        "Source": "@FUSE_BIN@",
+        "Target": "",
+        "Options": [
+          "lowerdir=/dev/shm/isolation-golden/fork/lower",
+          "upperdir=/dev/shm/isolation-golden/fork/upper",
+          "workdir=/dev/shm/isolation-golden/fork/work",
+          "verify_cost"
+        ]
+      }
+    ],
+    "probe_script": "fork_mount_probe.sh"
+  },
+  {
     "name": "wait-usage-none",
     "validation": "",
     "wait": {

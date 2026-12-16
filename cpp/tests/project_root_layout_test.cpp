@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -23,6 +24,9 @@
 #endif
 #ifndef WS_GOLDENS
 #error "WS_GOLDENS"
+#endif
+#ifndef WS_FUSE_BIN
+#error "WS_FUSE_BIN"
 #endif
 
 namespace {
@@ -85,11 +89,70 @@ bool create_exposes(const ws::json::Value &payload, std::string &target, std::st
     return true;
 }
 
-int run_layout_worker(const char *bin, const std::string &script, const std::string &payload,
-                      const std::string &target, const std::vector<std::string> &probe_args,
-                      const std::string &log) {
+bool setup_fork_fixtures(const ws::json::Value &mounts, std::string &error) {
+    if (!mounts.is_array()) return true;
+    for (const ws::json::Value &mount : mounts.array()) {
+        if (!mount.is_object()) continue;
+        const auto *type = mount.field("Type");
+        if (type == nullptr || type->kind() != ws::json::Value::Kind::String ||
+            type->str() != "fuse-overlayfs-fork") {
+            continue;
+        }
+        const auto *options = mount.field("Options");
+        if (options == nullptr || !options->is_array()) continue;
+        for (const ws::json::Value &option : options->array()) {
+            const std::string text = option.str();
+            const std::size_t eq = text.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = text.substr(0, eq);
+            if (key != "lowerdir" && key != "upperdir" && key != "workdir") continue;
+            const std::string value = text.substr(eq + 1);
+            for (std::size_t at = 0;;) {
+                const std::size_t colon = value.find(':', at);
+                const std::size_t stop = colon == std::string::npos ? value.size() : colon;
+                const std::string dir = value.substr(at, stop - at);
+                if (!dir.starts_with("/dev/shm/isolation-golden/")) {
+                    error = "fork fixture " + dir + " is not under the fixture root";
+                    return false;
+                }
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+                std::filesystem::create_directories(dir, ec);
+                if (ec) {
+                    error = "create " + dir + ": " + ec.message();
+                    return false;
+                }
+                if (::chmod(dir.c_str(), 0755) != 0) {
+                    error = "chmod " + dir + ": " + std::strerror(errno);
+                    return false;
+                }
+                if (key == "lowerdir") {
+                    const std::string hello = dir + "/hello";
+                    std::ofstream file(hello);
+                    if (!file) {
+                        error = "create " + hello;
+                        return false;
+                    }
+                    file << "from-lower\n";
+                    file.close();
+                    if (::chmod(hello.c_str(), 0644) != 0) {
+                        error = "chmod " + hello + ": " + std::strerror(errno);
+                        return false;
+                    }
+                }
+                if (colon == std::string::npos) break;
+                at = colon + 1;
+            }
+        }
+    }
+    return true;
+}
+
+int run_layout_worker(const char *bin, const std::string &script, const std::string &mounts,
+                      const std::string &payload, const std::string &target,
+                      const std::vector<std::string> &probe_args, const std::string &log) {
     std::vector<std::string> args{"-w", "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork", bin,
-                                  "mount-worker", target, "[]", payload,
+                                  "mount-worker", target, mounts, payload,
                                   "/bin/sh", "-c", script, "sh"};
     args.insert(args.end(), probe_args.begin(), probe_args.end());
     ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
@@ -99,8 +162,6 @@ int run_layout_worker(const char *bin, const std::string &script, const std::str
 TEST(Isolation, RootLayoutMatchesGoGolden) {
     const auto golden = ws::json::parse(ws::test::read_file(std::string(WS_GOLDENS) + "/isolation_go.json"));
     ASSERT_TRUE(golden && golden->is_array());
-    const std::string script = ws::test::read_file(std::string(WS_GOLDENS) + "/root_layout_probe.sh");
-    ASSERT_FALSE(script.empty());
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     if (!namespaces_available(dir)) GTEST_SKIP() << "user/mount/PID namespaces unavailable";
@@ -120,8 +181,27 @@ TEST(Isolation, RootLayoutMatchesGoGolden) {
         if (const auto *args = row.field("probe_args"); args != nullptr && args->is_array()) {
             for (const ws::json::Value &arg : args->array()) probe_args.push_back(arg.str());
         }
+        std::string script_name = "root_layout_probe.sh";
+        if (const auto *script_field = row.field("probe_script");
+            script_field != nullptr && script_field->kind() == ws::json::Value::Kind::String) {
+            script_name = script_field->str();
+        }
+        const std::string script = ws::test::read_file(std::string(WS_GOLDENS) + "/" + script_name);
+        ASSERT_FALSE(script.empty()) << script_name;
+        std::string mounts = "[]";
+        if (const auto *mounts_field = row.field("mounts"); mounts_field != nullptr) {
+            mounts = mounts_field->dump();
+            const std::string placeholder = "@FUSE_BIN@";
+            for (std::size_t at = mounts.find(placeholder); at != std::string::npos;
+                 at = mounts.find(placeholder, at + std::strlen(WS_FUSE_BIN))) {
+                mounts.replace(at, placeholder.size(), WS_FUSE_BIN);
+            }
+            const auto parsed_mounts = ws::json::parse(mounts);
+            ASSERT_TRUE(parsed_mounts.has_value()) << mounts;
+            ASSERT_TRUE(setup_fork_fixtures(*parsed_mounts, error)) << error;
+        }
         const std::string log = dir(name->str() + ".log");
-        const int code = run_layout_worker(WS_CONTROL, script, payload->dump(), target, probe_args, log);
+        const int code = run_layout_worker(WS_CONTROL, script, mounts, payload->dump(), target, probe_args, log);
         ASSERT_EQ(code, 0) << ws::test::read_file(log);
         const std::vector<std::string> got = lines_of(ws::test::read_file(log));
         const std::vector<ws::json::Value> &expected = want->array();

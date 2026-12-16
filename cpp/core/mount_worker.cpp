@@ -5,6 +5,7 @@
 
 #include "core/json_go.hpp"
 #include "core/control_config.hpp"
+#include "core/killpoint.hpp"
 #include "core/path_util.hpp"
 
 #include <fcntl.h>
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -182,7 +184,16 @@ struct Isolation {
     std::vector<Cover> exposes;
     bool network = false;
     bool minimal_root = false;
+    // isolation.go ForkDevice/ForkLayers/ForkBinary: set by the mount worker
+    // for a verification folder, never sent in the JSON payload.
+    bool fork_device = false;
+    std::vector<std::string> fork_layers;
+    std::string fork_binary;
 };
+
+constexpr std::string_view kForkLayerDir = "/.overlayfs-pipeline/layers";
+constexpr std::string_view kForkBinaryPath = "/.overlayfs-pipeline/fuse-overlayfs";
+constexpr long kFuseSuperMagic = 0x65735546;
 
 bool path_under(std::string_view path, std::string_view parent) {
     return path.size() > parent.size() && path.starts_with(parent) && path[parent.size()] == '/';
@@ -291,6 +302,11 @@ bool isolation_fail(std::string text) {
 bool isolation_fail_errno(std::string text, int err) {
     isolation_step_error = std::move(text) + ": " + go_errno_text(err);
     return false;
+}
+
+int log_workspaced_error(const std::string &message, int code) {
+    std::fputs(slog_text_line(message, {{"component", "workspaced"}, {"exit", std::to_string(code)}}).c_str(), stderr);
+    return code;
 }
 
 bool remount_read_only(const std::string &path) {
@@ -496,6 +512,9 @@ bool apply_minimal_root(const Isolation &isolation) {
     for (const char *dev : kDevices) {
         if (!add(std::string("/dev/") + dev, true, false, true)) return false;
     }
+    if (isolation.fork_device) {
+        if (!add("/dev/fuse", true, false, true)) return false;
+    }
     if (isolation.network) {
         const std::string dir = "/run/systemd/resolve";
         int err = 0;
@@ -512,6 +531,26 @@ bool apply_minimal_root(const Isolation &isolation) {
             opened.push_back(fd);
             sources.push_back({dir, false, false, fd, {}, false});
         }
+    }
+    std::vector<int> layer_fds;
+    int fork_binary_fd = -1;
+    for (const std::string &dir : isolation.fork_layers) {
+        const int fd = ::open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            const int saved = errno;
+            return isolation_fail_errno("mount worker: open the layer " + dir, saved);
+        }
+        opened.push_back(fd);
+        layer_fds.push_back(fd);
+    }
+    if (!isolation.fork_binary.empty()) {
+        const int fd = ::open(isolation.fork_binary.c_str(), O_PATH | O_CLOEXEC);
+        if (fd < 0) {
+            const int saved = errno;
+            return isolation_fail_errno("mount worker: open the fork " + isolation.fork_binary, saved);
+        }
+        opened.push_back(fd);
+        fork_binary_fd = fd;
     }
     // The new root lives on a tmpfs mounted over /tmp of this namespace
     // (every source is already open).
@@ -593,6 +632,36 @@ bool apply_minimal_root(const Isolation &isolation) {
                 const int saved = errno;
                 return isolation_fail_errno("mount worker: remount " + src.dir + " read-only", saved);
             }
+        }
+    }
+    if (fork_binary_fd >= 0) {
+        std::string error;
+        if (!make_directories(at("/.overlayfs-pipeline"), error, 0755)) {
+            isolation_step_error = error;
+            return false;
+        }
+        if (!create_file(at(kForkBinaryPath), 0555, error)) {
+            isolation_step_error = error;
+            return false;
+        }
+        const std::string from = "/proc/self/fd/" + std::to_string(fork_binary_fd);
+        if (::mount(from.c_str(), at(kForkBinaryPath).c_str(), "", MS_BIND, "") != 0) {
+            const int saved = errno;
+            return isolation_fail_errno("mount worker: bind the fork " + isolation.fork_binary, saved);
+        }
+    }
+    for (std::size_t i = 0; i < layer_fds.size(); ++i) {
+        const std::string target = at(std::string(kForkLayerDir) + "/" + std::to_string(i));
+        std::string error;
+        if (!make_directories(target, error, 0700)) {
+            isolation_step_error = error;
+            return false;
+        }
+        const std::string from = "/proc/self/fd/" + std::to_string(layer_fds[i]);
+        if (::mount(from.c_str(), target.c_str(), "", MS_BIND, "") != 0) {
+            const int saved = errno;
+            return isolation_fail_errno(
+                "mount worker: bind the layer " + isolation.fork_layers[i] + " for the verification folder", saved);
         }
     }
     // A /dev/pts of its own and the usual links.
@@ -859,6 +928,151 @@ int run_project_build(const std::string &target, const std::vector<std::string> 
     return 1;
 }
 
+std::string go_path_dir(const std::string &path) {
+    if (path.empty()) return ".";
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string::npos) return ".";
+    return clean_path(path.substr(0, slash + 1));
+}
+
+std::string go_base_name(const std::string &path) {
+    if (path.empty()) return ".";
+    const std::string clean = clean_path(path);
+    if (clean == "/") return "/";
+    const std::size_t slash = clean.rfind('/');
+    return slash == std::string::npos ? clean : clean.substr(slash + 1);
+}
+
+// forkFiles and openForkFiles (forkmount.go:113-151): the verification
+// folder's layers and fork binary, bound by the minimal-root pivot.
+struct ForkFiles {
+    std::string bin;
+    std::vector<std::string> layers;
+    std::vector<std::string> options;
+};
+
+bool open_fork_files(const SnapMount &mount, ForkFiles &out, std::string &error) {
+    out = ForkFiles{};
+    out.bin = mount.source;
+    std::map<std::string, int> bound;
+    const auto bind = [&](const std::string &dir) {
+        const auto found = bound.find(dir);
+        if (found != bound.end()) return found->second;
+        const int index = static_cast<int>(out.layers.size());
+        bound.emplace(dir, index);
+        out.layers.push_back(dir);
+        return index;
+    };
+    for (const std::string &option : mount.options) {
+        const std::size_t eq = option.find('=');
+        const std::string key = eq == std::string::npos ? option : option.substr(0, eq);
+        const std::string value = eq == std::string::npos ? std::string() : option.substr(eq + 1);
+        if (key != "lowerdir" && key != "upperdir" && key != "workdir") {
+            out.options.push_back(option); // a flag (verify_cost): no path to bind
+            continue;
+        }
+        std::vector<std::string> paths;
+        for (std::size_t at = 0;;) {
+            const std::size_t colon = value.find(':', at);
+            const std::size_t stop = colon == std::string::npos ? value.size() : colon;
+            const std::string dir = value.substr(at, stop - at);
+            if (key == "lowerdir") {
+                paths.push_back(std::string(kForkLayerDir) + "/" + std::to_string(bind(dir)));
+            } else {
+                paths.push_back(std::string(kForkLayerDir) + "/" + std::to_string(bind(go_path_dir(dir))) + "/" +
+                                go_base_name(dir));
+            }
+            if (colon == std::string::npos) break;
+            at = colon + 1;
+        }
+        std::string joined;
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            if (i != 0) joined.push_back(':');
+            joined += paths[i];
+        }
+        out.options.push_back(key + "=" + joined);
+    }
+    (void)error;
+    return true;
+}
+
+// forkFiles.mount (forkmount.go:158-189): after the pivot, the verification
+// folder is mounted by fork-mount-helper in a copied mount namespace, its
+// mount shared back into this one; /dev/fuse, the fork binary and the layer
+// binds then leave the build's root.
+bool mount_fork_files(const ForkFiles &f, const std::string &target, std::string &error) {
+    constexpr const char *kWorkerBinary = "/.overlayfs-pipeline/workspaced";
+    if (::mount("", target.c_str(), "", MS_SHARED, "") != 0) {
+        const int saved = errno;
+        error = "mount worker: make " + target + " shared for the verification folder: " + go_errno_text(saved);
+        return false;
+    }
+    std::string options;
+    for (std::size_t i = 0; i < f.options.size(); ++i) {
+        if (i != 0) options.push_back(',');
+        options += f.options[i];
+    }
+    const pid_t helper = static_cast<pid_t>(::syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, nullptr));
+    if (helper < 0) {
+        const int saved = errno;
+        error = "mount worker: the fork did not mount the verification folder at " + target + ": fork/exec " +
+                std::string(kWorkerBinary) + ": " + go_errno_text(saved);
+        return false;
+    }
+    if (helper == 0) {
+        if (::setsid() < 0) ::_exit(127);
+        (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
+        if (::chdir("/") != 0) ::_exit(127);
+        std::vector<std::string> words{kWorkerBinary, "fork-mount-helper", target, options};
+        std::vector<char *> args;
+        args.reserve(words.size() + 1);
+        for (std::string &word : words) args.push_back(word.data());
+        args.push_back(nullptr);
+        ::execve(kWorkerBinary, args.data(), ::environ);
+        ::_exit(127);
+    }
+    int status = 0;
+    while (::waitpid(helper, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::string why;
+        if (WIFEXITED(status)) why = "exit status " + std::to_string(WEXITSTATUS(status));
+        else if (WIFSIGNALED(status)) why = signal_exit(WTERMSIG(status), false);
+        else why = "exit status 1";
+        error = "mount worker: the fork did not mount the verification folder at " + target + ": " + why;
+        return false;
+    }
+    // The mount worker (the PID namespace's init) killed with the daemon
+    // serving: the namespace and the daemon go with it.
+    WS_KILL_POINT("vfolder-mounted");
+    if (::mount("", target.c_str(), "", MS_PRIVATE, "") != 0) {
+        const int saved = errno;
+        error = "mount worker: make " + target + " private again: " + go_errno_text(saved);
+        return false;
+    }
+    std::vector<std::string> detach{"/dev/fuse", std::string(kForkBinaryPath)};
+    for (std::size_t i = 0; i < f.layers.size(); ++i) {
+        detach.push_back(std::string(kForkLayerDir) + "/" + std::to_string(i));
+    }
+    for (const std::string &dir : detach) {
+        if (::umount2(dir.c_str(), MNT_DETACH) != 0) {
+            const int saved = errno;
+            error = "mount worker: detach " + dir + " from the build's root: " + go_errno_text(saved);
+            return false;
+        }
+    }
+    struct statfs st {};
+    const int statfs_error = ::statfs(target.c_str(), &st) != 0 ? errno : 0;
+    if (statfs_error != 0 || static_cast<long>(st.f_type) != kFuseSuperMagic) {
+        char type[32];
+        std::snprintf(type, sizeof type, "0x%llx", static_cast<unsigned long long>(st.f_type));
+        error = "mount worker: " + target + " is not the fork's mount after the helper (statfs type " +
+                std::string(type) + ", " +
+                (statfs_error != 0 ? go_errno_text(statfs_error) : std::string("<nil>")) + ")";
+        return false;
+    }
+    return true;
+}
+
 int worker(const std::string &target, const std::vector<SnapMount> &snapshot, const Isolation *isolation,
            const std::vector<std::string> &argv, std::string &error) {
     if (::mount("", "/", "", MS_REC | MS_PRIVATE, "") != 0) {
@@ -891,6 +1105,7 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
         std::fprintf(stderr, "mount path %s must be empty\n", target.c_str());
         return 1;
     }
+    std::optional<ForkFiles> deferred;
     for (const SnapMount &mount : snapshot) {
         if (mount.type == "bind") {
             unsigned long flags = MS_BIND;
@@ -902,6 +1117,18 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "bind", flags, "") != 0) return 1;
             if (ro && ::mount("", target.c_str(), "", flags | MS_REMOUNT | MS_RDONLY, "") != 0) return 1;
         } else if (mount.type == "fuse-overlayfs-fork") {
+            if (isolation != nullptr && isolation->minimal_root) {
+                // Mounted after the pivot, from a namespace that never held
+                // the host tree (forkmount.go startForkInRoot).
+                if (deferred.has_value()) {
+                    error = "mount worker: more than one verification folder for " + target;
+                    return 1;
+                }
+                ForkFiles files;
+                if (!open_fork_files(mount, files, error)) return 1;
+                deferred = std::move(files);
+                continue;
+            }
             std::string options;
             for (const std::string &option : mount.options) {
                 if (!options.empty()) options.push_back(',');
@@ -930,17 +1157,32 @@ int worker(const std::string &target, const std::vector<SnapMount> &snapshot, co
             if (::mount(mount.source.c_str(), target.c_str(), "overlay", 0, options.c_str()) != 0) return 1;
         } else return 1;
     }
+    std::optional<Isolation> isolation_holder;
+    const Isolation *iso = isolation;
+    if (deferred.has_value() && isolation != nullptr) {
+        isolation_holder = *isolation;
+        isolation_holder->fork_device = true;
+        isolation_holder->fork_layers = deferred->layers;
+        isolation_holder->fork_binary = deferred->bin;
+        iso = &*isolation_holder;
+    }
     // Go's mounted returns these errors; main logs the error as its record.
-    if ((isolation != nullptr && !apply_isolation(*isolation)) ||
-        (isolation != nullptr && !isolation->network && !isolate_network())) {
+    if (iso != nullptr && !apply_isolation(*iso)) {
         error = isolation_step_error;
         return 1;
     }
+    if (deferred.has_value() && !mount_fork_files(*deferred, target, error)) {
+        return 1;
+    }
     close_on_exec_above2();
-    if (isolation != nullptr && isolation->minimal_root) {
+    if (iso != nullptr && !iso->network && !isolate_network()) {
+        error = isolation_step_error;
+        return 1;
+    }
+    if (iso != nullptr && iso->minimal_root) {
         return run_project_build(target, argv, error);
     }
-    return run_command(argv, target, isolation != nullptr, error);
+    return run_command(argv, target, iso != nullptr, error);
 }
 
 } // namespace
@@ -1136,6 +1378,20 @@ int mount_worker_wait(int argc, char **argv) {
     }
     if (status < 0) status = 1;
     ::_exit(status);
+}
+
+int fork_mount_helper(int argc, char **argv) {
+    // forkMountHelper (forkmount.go:194-200): execs the fork bound into the
+    // minimal root with the prepared options.
+    if (argc != 3) return log_workspaced_error("fork-mount-helper TARGET OPTIONS", 2);
+    std::vector<std::string> words{"fuse-overlayfs", "-o", argv[2], argv[1]};
+    std::vector<char *> args;
+    args.reserve(words.size() + 1);
+    for (std::string &word : words) args.push_back(word.data());
+    args.push_back(nullptr);
+    ::execve(std::string(kForkBinaryPath).c_str(), args.data(), ::environ);
+    const int saved = errno;
+    return log_workspaced_error("fork-mount-helper: exec the fork: " + go_errno_text(saved), 1);
 }
 
 } // namespace ws

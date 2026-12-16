@@ -28,10 +28,12 @@ type isolationGoldenCase struct {
 	Isolation  json.RawMessage   `json:"isolation,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
 	Claims     map[string]string `json:"claims,omitempty"`
-	Payload    json.RawMessage   `json:"payload,omitempty"`
-	ProbeArgs  []string          `json:"probe_args,omitempty"`
-	RootLayout []string          `json:"root_layout,omitempty"`
-	Wait       *waitGoldenCase   `json:"wait,omitempty"`
+	Payload     json.RawMessage   `json:"payload,omitempty"`
+	ProbeArgs   []string          `json:"probe_args,omitempty"`
+	RootLayout  []string          `json:"root_layout,omitempty"`
+	Mounts      json.RawMessage   `json:"mounts,omitempty"`
+	ProbeScript string            `json:"probe_script,omitempty"`
+	Wait        *waitGoldenCase   `json:"wait,omitempty"`
 }
 
 // normalizeWait strips the varying time= and the process's own pid from Go's
@@ -95,7 +97,11 @@ func recordRootLayout(t *testing.T, item *isolationGoldenCase, goldenDir string)
 	if worker == "" {
 		t.Fatalf("%s: ISOLATION_GO_WORKER is required to record the minimal root layout", item.Name)
 	}
-	probe, err := os.ReadFile(filepath.Join(goldenDir, "root_layout_probe.sh"))
+	probe_name := item.ProbeScript
+	if probe_name == "" {
+		probe_name = "root_layout_probe.sh"
+	}
+	probe, err := os.ReadFile(filepath.Join(goldenDir, probe_name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +127,52 @@ func recordRootLayout(t *testing.T, item *isolationGoldenCase, goldenDir string)
 			t.Fatal(err)
 		}
 	}
+	mounts := "[]"
+	if len(item.Mounts) != 0 {
+		mounts = strings.ReplaceAll(string(item.Mounts), "@FUSE_BIN@", os.Getenv("WS_FUSE_BIN"))
+		var parsed []struct {
+			Type    string   `json:"Type"`
+			Options []string `json:"Options"`
+		}
+		if err := json.Unmarshal([]byte(mounts), &parsed); err != nil {
+			t.Fatalf("%s: %v", item.Name, err)
+		}
+		for _, mount := range parsed {
+			if mount.Type != "fuse-overlayfs-fork" {
+				continue
+			}
+			for _, option := range mount.Options {
+				key, value, _ := strings.Cut(option, "=")
+				if key != "lowerdir" && key != "upperdir" && key != "workdir" {
+					continue
+				}
+				for _, dir := range strings.Split(value, ":") {
+					if !strings.HasPrefix(dir, "/dev/shm/isolation-golden/") {
+						t.Fatalf("%s: fork fixture %s is not under the fixture root", item.Name, dir)
+					}
+					if err := os.RemoveAll(dir); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(dir, 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(dir, 0755); err != nil {
+						t.Fatal(err)
+					}
+					if key == "lowerdir" {
+						if err := os.WriteFile(filepath.Join(dir, "hello"), []byte("from-lower\n"), 0644); err != nil {
+							t.Fatal(err)
+						}
+						if err := os.Chmod(filepath.Join(dir, "hello"), 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+		}
+	}
 	args := []string{"-w", "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork", worker, "mount-worker",
-		target, "[]", string(item.Payload), "/bin/sh", "-c", string(probe), "sh"}
+		target, mounts, string(item.Payload), "/bin/sh", "-c", string(probe), "sh"}
 	args = append(args, item.ProbeArgs...)
 	cmd := exec.Command("/usr/bin/setsid", args...)
 	var stderr bytes.Buffer

@@ -32,4 +32,8 @@ int mount_worker_main(int argc, char **argv);
 /// and exits with its status.
 int mount_worker_wait(int argc, char **argv);
 
+/// `fork-mount-helper TARGET OPTIONS`, Go forkMountHelper's internal surface:
+/// execs the fork bound at /.overlayfs-pipeline/fuse-overlayfs.
+int fork_mount_helper(int argc, char **argv);
+
 } // namespace ws

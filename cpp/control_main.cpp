@@ -216,6 +216,9 @@ int main(int argc, char **argv) {
         if (mode == "mount-worker-wait") {
             return ws::mount_worker_wait(argc - 1, argv + 1);
         }
+        if (mode == "fork-mount-helper") {
+            return ws::fork_mount_helper(argc - 1, argv + 1);
+        }
         if (mode == "request-supervisor") {
             return ws::supervisor::supervise_request(argc - 1, argv + 1);
         }

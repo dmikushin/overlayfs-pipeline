@@ -198,15 +198,56 @@ struct WorkerLayout {
     std::string text;
 };
 
-WorkerLayout run_minimal_layout(const char *bin, const std::string &script, const std::string &payload,
-                                const std::string &target, const std::vector<std::string> &probe_args,
-                                const std::string &log) {
+WorkerLayout run_minimal_mounts(const char *bin, const std::string &script, const std::string &mounts,
+                                const std::string &payload, const std::string &target,
+                                const std::vector<std::string> &probe_args, const std::string &log) {
     std::vector<std::string> args{"-w", "/usr/bin/unshare", "-Ur", "-m", "-p", "--fork", bin,
-                                  "mount-worker", target, "[]", payload, "/bin/sh", "-c", script, "sh"};
+                                  "mount-worker", target, mounts, payload, "/bin/sh", "-c", script, "sh"};
     args.insert(args.end(), probe_args.begin(), probe_args.end());
     ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
     const int code = child.wait();
     return {code, ws::test::read_file(log)};
+}
+
+WorkerLayout run_minimal_layout(const char *bin, const std::string &script, const std::string &payload,
+                                const std::string &target, const std::vector<std::string> &probe_args,
+                                const std::string &log) {
+    return run_minimal_mounts(bin, script, "[]", payload, target, probe_args, log);
+}
+
+std::string normalize_worker_log(std::string text) {
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    if (text.starts_with("time=")) {
+        const std::string rest = text.substr(5);
+        const std::size_t space = rest.find(' ');
+        if (space != std::string::npos) text = rest.substr(space);
+    }
+    return text;
+}
+
+void setup_fork_fixture(const std::string &base) {
+    for (const char *sub : {"/view", "/lower", "/upper", "/work"}) {
+        const std::string path = base + sub;
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+        ::chmod(path.c_str(), 0755);
+    }
+    std::ofstream(base + "/lower/hello") << "from-lower\n";
+    ::chmod((base + "/lower/hello").c_str(), 0644);
+}
+
+std::string fork_mount_json(const std::string &source, const std::string &base) {
+    const auto quote = [](const std::string &text) { return ws::json::Value::string(text).dump(); };
+    return "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":" + quote(source) + ",\"Target\":\"\",\"Options\":[" +
+           "\"lowerdir=" + base + "/lower\",\"upperdir=" + base + "/upper\",\"workdir=" + base +
+           "/work\",\"verify_cost\"]}]";
+}
+
+bool namespaces_available_for(const ws::test::TempDir &dir) {
+    ws::test::Exec probe("/usr/bin/unshare", {"-Ur", "-m", "-p", "--fork", "/bin/true"}, {},
+                         ws::test::ExecEnv::Inherit, dir("unshare-probe.log"));
+    return probe.wait() == 0;
 }
 
 } // namespace
@@ -253,5 +294,95 @@ TEST(MountWorker, ProjectMinimalRootLayoutMatchesGo) {
         ASSERT_EQ(go.code, 0) << go.text;
         EXPECT_EQ(cpp.code, go.code) << cpp.text;
         EXPECT_EQ(cpp.text, go.text);
+    }
+}
+
+// forkmount.go + isolation.go ForkDevice/ForkLayers/ForkBinary: a project
+// build's verification folder is mounted by the post-pivot fork helper, its
+// binds detached, and the build sees the FUSE mount.
+TEST(MountWorker, ProjectForkFolderMatchesGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    if (!namespaces_available_for(dir)) GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    const std::string script = ws::test::read_file(std::string(WS_GOLDENS) + "/fork_mount_probe.sh");
+    ASSERT_FALSE(script.empty());
+    const std::string base = dir("fork");
+    const std::string view = base + "/view";
+    setup_fork_fixture(base);
+    const std::string mounts = fork_mount_json(WS_FUSE_BIN, base);
+    const std::string payload = layout_payload(view, "", "", false);
+    const WorkerLayout go = run_minimal_mounts(WS_GO_WORKSPACED, script, mounts, payload, view, {view},
+                                               dir("go-fork.log"));
+    ASSERT_EQ(go.code, 0) << go.text;
+    EXPECT_EQ(ws::test::read_file(base + "/upper/added"), "new\n");
+    setup_fork_fixture(base);
+    const WorkerLayout cpp = run_minimal_mounts(WS_CONTROL, script, mounts, payload, view, {view},
+                                                dir("cpp-fork.log"));
+    ASSERT_EQ(cpp.code, 0) << cpp.text;
+    EXPECT_EQ(ws::test::read_file(base + "/upper/added"), "new\n");
+    EXPECT_EQ(cpp.text, go.text);
+}
+
+TEST(MountWorker, ProjectForkErrorsMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    if (!namespaces_available_for(dir)) GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    const std::string base = dir("fork");
+    const std::string view = base + "/view";
+    setup_fork_fixture(base);
+    const std::string mounts = fork_mount_json(WS_FUSE_BIN, base);
+    const std::string payload = layout_payload(view, "", "", false);
+    const std::string missing_layer =
+        "[{\"Type\":\"fuse-overlayfs-fork\",\"Source\":" + ws::json::Value::string(WS_FUSE_BIN).dump() +
+        ",\"Target\":\"\",\"Options\":[\"lowerdir=" + base + "/missing\",\"upperdir=" + base +
+        "/upper\",\"workdir=" + base + "/work\",\"verify_cost\"]}]";
+    const std::string missing_source = fork_mount_json(base + "/no-such-fork", base);
+    const std::string non_mounting_source = fork_mount_json("/bin/true", base);
+    const std::vector<std::pair<std::string, std::string>> cases{
+        {"[" + mounts.substr(1, mounts.size() - 2) + "," + mounts.substr(1, mounts.size() - 2) + "]", "two-folders"},
+        {missing_layer, "missing-layer"},
+        {missing_source, "missing-source"},
+        {non_mounting_source, "non-mounting"},
+    };
+    for (const auto &[mount_json, label] : cases) {
+        SCOPED_TRACE(label);
+        setup_fork_fixture(base);
+        const WorkerLayout go = run_minimal_mounts(WS_GO_WORKSPACED, "", mount_json, payload, view, {},
+                                                   dir("go-" + label + ".log"));
+        setup_fork_fixture(base);
+        const WorkerLayout cpp = run_minimal_mounts(WS_CONTROL, "", mount_json, payload, view, {},
+                                                    dir("cpp-" + label + ".log"));
+        EXPECT_EQ(go.code, 1) << go.text;
+        EXPECT_EQ(cpp.code, go.code) << cpp.text;
+        const std::string go_log = normalize_worker_log(go.text);
+        const std::string cpp_log = normalize_worker_log(cpp.text);
+        EXPECT_EQ(cpp_log, go_log);
+    }
+}
+
+// forkMountHelper's refusals on the host: wrong argument count and the
+// missing bound fork.
+TEST(MountWorker, ForkHelperRefusalsMatchGo) {
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    int index = 0;
+    for (const std::vector<std::string> &tail : {std::vector<std::string>{}, std::vector<std::string>{"T"},
+                                                 std::vector<std::string>{"T", "verify_cost"}}) {
+        SCOPED_TRACE(tail.size());
+        const std::string suffix = std::to_string(index++);
+        auto run = [&](const char *bin, const std::string &log) {
+            std::vector<std::string> args{"fork-mount-helper"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            ws::test::Exec child(bin, args, {}, ws::test::ExecEnv::Inherit, log);
+            return child.wait();
+        };
+        const std::string go_path = dir("go-helper-" + suffix + ".log");
+        const std::string cpp_path = dir("cpp-helper-" + suffix + ".log");
+        const int go_code = run(WS_GO_WORKSPACED, go_path);
+        const int cpp_code = run(WS_CONTROL, cpp_path);
+        EXPECT_EQ(cpp_code, go_code);
+        const std::string go_log = normalize_worker_log(ws::test::read_file(go_path));
+        const std::string cpp_log = normalize_worker_log(ws::test::read_file(cpp_path));
+        EXPECT_EQ(cpp_log, go_log);
     }
 }
