@@ -433,6 +433,61 @@ TEST(RunGoParity, ProjectBuildIsolationMatchesGo) {
                      true, {{"OVERLAY_LAND_PROJECT", "project"}});
 }
 
+// R23 project build view: with OVERLAY_LAND_PROJECT the build runs in the
+// minimal root, not the operator covers. Go and C++ must see the same thing:
+// the minimal tmpfs root, a /proc holding only the build's PID namespace, and
+// no project state directory at all (an operator run's cover would list it
+// empty; a silent downgrade must not pass this).
+TEST(RunGoParity, ProjectIsolationViewMatchesGo) {
+    Fixture fixture;
+    ASSERT_TRUE(fixture.start());
+    std::string worker_error;
+    const WorkerProbe worker = mount_worker_available(fixture.dir, &worker_error);
+    ASSERT_NE(worker, WorkerProbe::LaunchFailed) << worker_error;
+    if (worker == WorkerProbe::NamespaceRefused) GTEST_SKIP() << worker_error;
+    std::ofstream(fixture.dir("service/go-state/isolation-listing-marker")) << "go";
+    std::ofstream(fixture.dir("service/cpp-state/isolation-listing-marker")) << "cpp";
+    Process go_serve, cpp_serve;
+    ASSERT_TRUE(fixture.start_serves(&go_serve, &cpp_serve));
+    const std::string script =
+        "printf 'root\\n'; LC_ALL=C ls -1a / | LC_ALL=C sort; "
+        "printf 'proc-count\\n'; (set -- /proc/[0-9]*; echo $#); "
+        "printf 'state\\n'; if [ -e \"$1\" ]; then LC_ALL=C ls -1a \"$1\" | LC_ALL=C sort; else printf 'missing\\n'; fi; printf 'state-end\\n'; "
+        "printf 'cwd\\n'; pwd; "
+        "printf 'root-type\\n'; stat -f -c %T /";
+    const Result go = fixture.run(WS_GO_WORKSPACED, fixture.go_config,
+                                  {"-commit", "project-isolation-go", "--", "sh", "-ec", script, "sh",
+                                   fixture.dir("service/go-state")},
+                                  "go", {{"OVERLAY_LAND_PROJECT", "project"}});
+    const Result cpp = fixture.run(WS_CONTROL, fixture.cpp_config,
+                                   {"-commit", "project-isolation-cpp", "--", "sh", "-ec", script, "sh",
+                                    fixture.dir("service/cpp-state")},
+                                   "cpp", {{"OVERLAY_LAND_PROJECT", "project"}});
+    go_serve.stop();
+    cpp_serve.stop();
+    ASSERT_EQ(go.code, 0) << go.err;
+    EXPECT_EQ(cpp.code, go.code) << cpp.err;
+    const std::string go_out = normalize(go.out);
+    const std::string cpp_out = normalize(cpp.out);
+    EXPECT_EQ(cpp_out, go_out);
+    const auto section = [](const std::string &text, const std::string &head, const std::string &tail) {
+        const std::size_t begin = text.find(head);
+        const std::size_t end = text.find(tail);
+        if (begin == std::string::npos || end == std::string::npos || end < begin + head.size()) return std::string();
+        return text.substr(begin + head.size(), end - begin - head.size());
+    };
+    for (const std::string *out : {&go_out, &cpp_out}) {
+        EXPECT_EQ(section(*out, "state\n", "state-end\n"), "missing\n") << *out;
+        const std::string root = section(*out, "root\n", "proc-count\n");
+        EXPECT_NE(root.find("\n.overlayfs-pipeline\n"), std::string::npos) << *out;
+        EXPECT_EQ(root.find("\nhome\n"), std::string::npos) << *out;
+        EXPECT_EQ(root.find("\nvar\n"), std::string::npos) << *out;
+        EXPECT_NE(out->find("root-type\ntmpfs\n"), std::string::npos) << *out;
+        EXPECT_EQ(out->find("isolation-listing-marker"), std::string::npos) << *out;
+    }
+    EXPECT_EQ(section(go_out, "proc-count\n", "state\n"), section(cpp_out, "proc-count\n", "state\n"));
+}
+
 TEST(RunGoParity, SuccessCommitsWrittenFile) {
     Fixture fixture;
     ASSERT_TRUE(fixture.start());
