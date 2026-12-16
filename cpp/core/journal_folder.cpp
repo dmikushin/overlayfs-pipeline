@@ -123,6 +123,11 @@ std::expected<std::vector<std::string>, IoError> take_strings(const json::Value 
     }
     std::vector<std::string> out;
     for (const json::Value &item : v->array()) {
+        // encoding/json decodes null into a string element as the zero value.
+        if (item.is_null()) {
+            out.emplace_back();
+            continue;
+        }
         if (item.kind() != json::Value::Kind::String) {
             return std::unexpected(err_at(path, std::string(key) + " holds a non-string"));
         }
@@ -819,12 +824,328 @@ std::expected<void, IoError> remove_folder_restore_journal(const Layout &layout,
 
 std::string folder_record_compact_json(const FolderRecord &record) { return record_json(record).dump(); }
 
-std::expected<FolderRecord, IoError> parse_folder_record_json(std::string_view bytes, std::string_view path) {
-    auto obj = parse_object(bytes, path);
-    if (!obj) {
-        return std::unexpected(obj.error());
+namespace {
+
+// json.Unmarshal's field type check for folderRecord, with encoding/json's
+// words. Go decodes a struct by walking the object's members in file order
+// and reporting the first member whose value its field cannot take: the
+// member's name is the JSON key as written, and the path through nested
+// structs is joined with dots. Null is accepted for every field kind.
+enum class FolderFieldKind { String, Int, Uint64, Bool, StringSlice, Struct };
+
+struct FolderStruct;
+
+struct FolderFieldDef {
+    const char *name;
+    FolderFieldKind kind;
+    const char *go_type;
+    const FolderStruct *nested;
+};
+
+struct FolderStruct {
+    const FolderFieldDef *fields;
+    std::size_t count;
+};
+
+const FolderFieldDef kFolderWaitingFields[] = {
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"reason", FolderFieldKind::String, "string", nullptr},
+    {"stamp", FolderFieldKind::Int, "int64", nullptr},
+    {"base", FolderFieldKind::String, "string", nullptr},
+};
+const FolderStruct kFolderWaitingSchema{kFolderWaitingFields, 4};
+
+const FolderFieldDef kFolderCleanedFields[] = {
+    {"base", FolderFieldKind::String, "string", nullptr},
+    {"files", FolderFieldKind::Int, "int", nullptr},
+    {"bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+};
+const FolderStruct kFolderCleanedSchema{kFolderCleanedFields, 3};
+
+const FolderFieldDef kFolderShadowFields[] = {
+    {"commit", FolderFieldKind::String, "string", nullptr},
+    {"taken", FolderFieldKind::String, "string", nullptr},
+    {"checked", FolderFieldKind::String, "string", nullptr},
+    {"stamp", FolderFieldKind::Int, "int64", nullptr},
+    {"clean", FolderFieldKind::Bool, "bool", nullptr},
+    {"ignored_work", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"git_work", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"gitstate", FolderFieldKind::String, "string", nullptr},
+    {"bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+};
+const FolderStruct kFolderShadowSchema{kFolderShadowFields, 9};
+
+const FolderFieldDef kFolderShadowRefusedFields[] = {
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"cap", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"reason", FolderFieldKind::String, "string", nullptr},
+};
+const FolderStruct kFolderShadowRefusedSchema{kFolderShadowRefusedFields, 4};
+
+const FolderFieldDef kFolderPendingFields[] = {
+    {"op", FolderFieldKind::String, "string", nullptr},
+    {"paths", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"base", FolderFieldKind::String, "string", nullptr},
+    {"old_base", FolderFieldKind::String, "string", nullptr},
+    {"new_lowers", FolderFieldKind::StringSlice, "[]string", nullptr},
+};
+const FolderStruct kFolderPendingSchema{kFolderPendingFields, 5};
+
+const FolderFieldDef kFolderLostFields[] = {
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"reason", FolderFieldKind::String, "string", nullptr},
+    {"store", FolderFieldKind::String, "string", nullptr},
+};
+const FolderStruct kFolderLostSchema{kFolderLostFields, 3};
+
+const FolderFieldDef kFolderRestoredFields[] = {
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"shadow", FolderFieldKind::String, "string", nullptr},
+    {"shadow_taken", FolderFieldKind::String, "string", nullptr},
+    {"old_base", FolderFieldKind::String, "string", nullptr},
+    {"base", FolderFieldKind::String, "string", nullptr},
+    {"head", FolderFieldKind::String, "string", nullptr},
+    {"written", FolderFieldKind::Int, "int", nullptr},
+    {"conflicts", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"kept", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"lost", FolderFieldKind::StringSlice, "[]string", nullptr},
+};
+const FolderStruct kFolderRestoredSchema{kFolderRestoredFields, 10};
+
+const FolderFieldDef kFolderLeaseFields[] = {
+    {"pid", FolderFieldKind::Int, "int", nullptr},
+    {"start", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"uid", FolderFieldKind::Int, "int", nullptr},
+    {"label", FolderFieldKind::String, "string", nullptr},
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"renewed", FolderFieldKind::Int, "int64", nullptr},
+};
+const FolderStruct kFolderLeaseSchema{kFolderLeaseFields, 6};
+
+const FolderFieldDef kFolderGitFields[] = {
+    {"base", FolderFieldKind::String, "string", nullptr},
+    {"gen_commit", FolderFieldKind::String, "string", nullptr},
+    {"head", FolderFieldKind::String, "string", nullptr},
+    {"materialized", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"conflicts", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"sent_objects", FolderFieldKind::String, "string", nullptr},
+    {"repo", FolderFieldKind::String, "string", nullptr},
+    {"repo_parent", FolderFieldKind::String, "string", nullptr},
+    {"repo_mount", FolderFieldKind::String, "string", nullptr},
+    {"empty_hooks", FolderFieldKind::String, "string", nullptr},
+    {"canonical", FolderFieldKind::String, "string", nullptr},
+    {"rechains", FolderFieldKind::Int, "int", nullptr},
+    {"cleaned", FolderFieldKind::Struct, "engine.folderCleaned", &kFolderCleanedSchema},
+    {"shadow", FolderFieldKind::Struct, "engine.folderShadow", &kFolderShadowSchema},
+    {"shadow_refused", FolderFieldKind::Struct, "engine.folderShadowRefused", &kFolderShadowRefusedSchema},
+    {"waiting", FolderFieldKind::Struct, "engine.folderWaiting", &kFolderWaitingSchema},
+    {"waiting_rechain", FolderFieldKind::Struct, "engine.folderWaiting", &kFolderWaitingSchema},
+};
+const FolderStruct kFolderGitSchema{kFolderGitFields, 17};
+
+const FolderFieldDef kFolderRecordFields[] = {
+    {"id", FolderFieldKind::String, "string", nullptr},
+    {"project", FolderFieldKind::String, "string", nullptr},
+    {"owner_uid", FolderFieldKind::Int, "int", nullptr},
+    {"owner_gid", FolderFieldKind::Int, "int", nullptr},
+    {"kind", FolderFieldKind::String, "string", nullptr},
+    {"generation", FolderFieldKind::String, "string", nullptr},
+    {"lowers", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"view", FolderFieldKind::String, "string", nullptr},
+    {"views", FolderFieldKind::Int, "int", nullptr},
+    {"mount", FolderFieldKind::String, "string", nullptr},
+    {"parent", FolderFieldKind::String, "string", nullptr},
+    {"path_in_container", FolderFieldKind::String, "string", nullptr},
+    {"store", FolderFieldKind::String, "string", nullptr},
+    {"max_upper_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"trash_max_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"created", FolderFieldKind::String, "string", nullptr},
+    {"build_dirs", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"ignored_work", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"pending", FolderFieldKind::Struct, "engine.folderPending", &kFolderPendingSchema},
+    {"lost", FolderFieldKind::Struct, "engine.folderLost", &kFolderLostSchema},
+    {"restored", FolderFieldKind::Struct, "engine.folderRestored", &kFolderRestoredSchema},
+    {"lease", FolderFieldKind::Struct, "engine.folderLease", &kFolderLeaseSchema},
+    {"git", FolderFieldKind::Struct, "engine.folderGit", &kFolderGitSchema},
+};
+const FolderStruct kFolderRecordSchema{kFolderRecordFields, 23};
+
+std::string folder_json_value_word(const json::Value &value, bool number_with_text) {
+    switch (value.kind()) {
+    case json::Value::Kind::Null:
+        return "null";
+    case json::Value::Kind::Bool:
+        return "bool";
+    case json::Value::Kind::Int:
+        return number_with_text ? "number " + value.number_text() : "number";
+    case json::Value::Kind::String:
+        return "string";
+    case json::Value::Kind::Array:
+        return "array";
+    case json::Value::Kind::Object:
+        return "object";
     }
-    return record_from(*obj, path);
+    return "value";
+}
+
+bool folder_numeric_type(std::string_view go_type) {
+    return go_type == "int" || go_type == "int64" || go_type == "uint64";
+}
+
+std::string folder_field_type_error(const json::Value &value, std::string_view field_path,
+                                    std::string_view go_type) {
+    return "json: cannot unmarshal " + folder_json_value_word(value, folder_numeric_type(go_type)) +
+           " into Go struct field folderRecord." + std::string(field_path) + " of type " + std::string(go_type);
+}
+
+std::string folder_element_type_error(const json::Value &value, std::string_view field_path, std::size_t index,
+                                      std::string_view go_type) {
+    return "json: cannot unmarshal " + folder_json_value_word(value, folder_numeric_type(go_type)) +
+           " into folderRecord." + std::string(field_path) + "." + std::to_string(index) + " of type " +
+           std::string(go_type);
+}
+
+bool folder_uint64_takes(std::string_view text) {
+    if (text.empty() || text[0] < '0' || text[0] > '9') {
+        return false;
+    }
+    constexpr uint64_t kMax = ~uint64_t{0};
+    uint64_t value = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (kMax - digit) / 10) {
+            return false;
+        }
+        value = value * 10 + digit;
+    }
+    return true;
+}
+
+bool folder_key_matches(std::string_view key, std::string_view name) {
+    if (key.size() != name.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        const char a = key[i] >= 'A' && key[i] <= 'Z' ? static_cast<char>(key[i] - 'A' + 'a') : key[i];
+        if (a != name[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const FolderFieldDef *folder_find_field(const FolderStruct &schema, std::string_view key) {
+    for (std::size_t i = 0; i < schema.count; ++i) {
+        if (key == schema.fields[i].name) {
+            return &schema.fields[i];
+        }
+    }
+    for (std::size_t i = 0; i < schema.count; ++i) {
+        if (folder_key_matches(key, schema.fields[i].name)) {
+            return &schema.fields[i];
+        }
+    }
+    return nullptr;
+}
+
+bool validate_folder_struct(const json::Value &obj, const FolderStruct &schema, const std::string &path,
+                            std::string &error) {
+    for (const auto &[key, value] : obj.object()) {
+        const FolderFieldDef *def = folder_find_field(schema, key);
+        if (def == nullptr) {
+            continue;
+        }
+        const std::string field_path = path.empty() ? key : path + "." + key;
+        if (value.is_null()) {
+            continue;
+        }
+        switch (def->kind) {
+        case FolderFieldKind::String:
+            if (value.kind() != json::Value::Kind::String) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            break;
+        case FolderFieldKind::Int:
+            if (value.kind() != json::Value::Kind::Int || !go_json_int64_takes(value.number_text())) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            break;
+        case FolderFieldKind::Uint64:
+            if (value.kind() != json::Value::Kind::Int || !folder_uint64_takes(value.number_text())) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            break;
+        case FolderFieldKind::Bool:
+            if (value.kind() != json::Value::Kind::Bool) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            break;
+        case FolderFieldKind::StringSlice:
+            if (value.kind() != json::Value::Kind::Array) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            for (std::size_t i = 0; i < value.array().size(); ++i) {
+                const json::Value &item = value.array()[i];
+                if (item.is_null()) {
+                    continue;
+                }
+                if (item.kind() != json::Value::Kind::String) {
+                    error = folder_element_type_error(item, field_path, i, "string");
+                    return false;
+                }
+            }
+            break;
+        case FolderFieldKind::Struct:
+            if (value.kind() != json::Value::Kind::Object) {
+                error = folder_field_type_error(value, field_path, def->go_type);
+                return false;
+            }
+            if (!validate_folder_struct(value, *def->nested, field_path, error)) {
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::expected<FolderRecord, IoError> parse_folder_record_json(std::string_view bytes, std::string_view path) {
+    // json.Unmarshal into folderRecord: the syntax and type failures in Go's
+    // own words, through the decoder control_config.cpp carries.
+    std::vector<std::pair<std::string, JsonMember>> members;
+    std::string decode_error;
+    if (!go_json_members(bytes, "engine.folderRecord", members, decode_error)) {
+        return std::unexpected(IoError{EINVAL, decode_error});
+    }
+    auto parsed = json::parse(bytes);
+    if (!parsed) {
+        return std::unexpected(IoError{EINVAL, parsed.error()});
+    }
+    if (parsed->is_null()) {
+        FolderRecord zero;
+        zero.lowers_null = true;
+        return zero;
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected(IoError{EINVAL, "json: cannot unmarshal " + folder_json_value_word(*parsed, false) +
+                                                    " into Go value of type engine.folderRecord"});
+    }
+    std::string type_error;
+    if (!validate_folder_struct(*parsed, kFolderRecordSchema, "", type_error)) {
+        return std::unexpected(IoError{EINVAL, type_error});
+    }
+    return record_from(*parsed, path);
 }
 
 } // namespace ws

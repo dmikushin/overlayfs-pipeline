@@ -138,6 +138,183 @@ state/format_version 1
 state/locks/
 state/locks/folder-leased
 
+[status-leased]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-leased-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[status-trash-file]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"open <fx>/store/trash: not a directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
+[status-owner-mismatch-idfield]
+exit=2
+stdout=''
+stderr='time=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\ntime=<t> level=ERROR msg="folder other belongs to uid <n>, not to the caller (uid <n>)" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=2\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder other belongs to uid <n>, not to the caller (uid <n>)","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":2}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "other", "owner_uid":<n>}
+state/format_version 1
+
+[status-unknown-kind]
+exit=0
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-unknown-kind-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "cache", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>, "zzz": 1}
+state/format_version 1
+
+[status-malformed-garbage]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: invalid character \'g\' looking for beginning of value" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: invalid character \'g\' looking for beginning of value","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json garbage
+state/format_version 1
+
+[status-malformed-type]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal string into Go struct field folderRecord.owner_uid of type int","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id": "leased", "owner_uid": "zero", "kind": "overlay"}
+state/format_version 1
+
+[status-malformed-empty]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: unexpected end of JSON input" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: unexpected end of JSON input" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: unexpected end of JSON input","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json 
+state/format_version 1
+
+[status-malformed-top-array]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal array into Go value of type engine.folderRecord","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json []
+state/format_version 1
+
+[status-malformed-nested]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal number into Go struct field folderRecord.git.repo of type string","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id":"leased","owner_uid":<n>,"kind":"overlay","git":{"repo":1}}
+state/format_version 1
+
+[status-malformed-uint64]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder leased: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.max_upper_bytes of type uint64","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"id":"leased","owner_uid":<n>,"kind":"overlay","max_upper_bytes":-1}
+state/format_version 1
+
+[status-order-probe]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="open <fx>/store/trash: not a directory" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"open <fx>/store/trash: not a directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+calls='--user --wait --pipe --quiet --collect --unit=status-order-probe-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active status-order-probe-folder@leased.service\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "<fx>/store", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/format_version 1
+
 [op-absent]
 exit=2
 stdout=''
@@ -550,7 +727,7 @@ exit=75
 stdout=''
 stderr='time=<t> level=ERROR msg="folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=75\ntime=<t> level=INFO msg=cancelled component=workspaced op=folder request=<id> invocation=<id> pid=<n> after="folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it" exit=75\n'
 audit='{"time":"<t>","level":"ERROR","msg":"folder leased: folder leased: the remove job (unit term-while-waiting-folder-job@leased.<attempt>.service) cancelled: terminated signal received; its unit not stopped: exit status 143: fake job stopped; the operation stays pending and the next round replays it","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":75}\n'
-calls='--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased remove <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/1000 -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus /usr/bin/systemctl --user stop term-while-waiting-folder-job@leased.<attempt>.service\n'
+calls='--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder-git@leased.service\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-job@leased.<attempt>.service -p Description=overlayfs-pipeline folder leased remove <self> folder-job -config <fx>/config.json -id leased\n--user --wait --pipe --quiet --collect --unit=term-while-waiting-folder-ctl@leased-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user stop term-while-waiting-folder-job@leased.<attempt>.service\n'
 disk:
 state/.reserve/
 state/.reserve/audit-dropped

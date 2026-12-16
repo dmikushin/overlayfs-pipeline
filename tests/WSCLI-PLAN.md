@@ -48,10 +48,17 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
    includes both an ordinary `-apply` refusal and `-- -apply`, which relays.
 8. **`sweep` without that refusal** — **Ported and Go-recorded.** C++ sends
    `sweep` and its tail unchanged.
-9. **`agent`** — **Excluded local front-end command: separate agent transport.** Go calls the separate
-   agent socket client, not the control socket.  This slice excludes that
-   transport, and routing it to the control recorder would invent a Go-absent
-   mechanism.
+9. **`agent`** — **Ported and Go-recorded.** Go calls the folder's agent channel
+   client (`agentClient`, `internal/engine/folder_agent.go`), not the control
+   socket: its own socket `$BUILD_SNAPSHOTTER_AGENT` (default `/run/agent.sock`),
+   the `FlagSet("agent")` flag parse and usage errors, `sync | status | ls
+   [-json] | explain KEY | undelete [PATH...]`, `explain` revision resolution
+   through `git rev-parse --verify` with git's stderr passed through, the pack
+   descriptor for `explain` and `sync` (an empty pack outside a repository, the
+   folder's `clientDelivery` pack inside one), the daemon reply refusal line,
+   the folder head file, and the relayed reply exit status. The golden records
+   stdout, stderr, exit, the exact agent request frames and descriptor payloads
+   for 24 cases, and the folder head file in the recording repository.
 10. **`git`** — **Ported and Go-recorded.** Go calls `workspaceGitMain`
     (`internal/engine/workspace_git.go`): the manual `--git-root` scan (flag
     or `$WORKSPACE_GIT_ROOT`), `git ls` (`project` then `folder -op ls -json`,
@@ -94,15 +101,45 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
 15. **`cache`** — **Done.** The C++ front end performs Go's local cache
     registration and removal; the recorded golden covers no-argument, help,
     create-help, and unknown-subcommand refusals without control traffic.
-16. **`ps`** — **Excluded local front-end command: local container listing.** Go validates no tail and
-    calls `workspacePs`; this slice excludes container commands.
-17. **`down`** — **Excluded local front-end command: local container stop.** Go requires one container
-    name and calls `workspaceDown`; this slice excludes container commands.
+16. **`ps`** — **Ported and Go-recorded.** Go validates no tail and calls
+    `workspacePs` (`internal/engine/workspace.go`): the sorted `<name>.json`
+    records in the state directory, each one's unit queried with `systemctl
+    --user show -p ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState`
+    and shown as `down` unless `LoadState=loaded` (then `ActiveState`), the
+    attachments joined as `git:target=folder` and caches as `cache:target`
+    (`-` when none). The golden records stdout, stderr, exit, the exact argv of
+    every systemctl call and the on-disk state for 13 cases: argument refusals,
+    empty list, records in active/failed/inactive/partial/not-found states,
+    unit and record errors, a file-named record and missing systemctl.
+17. **`down`** — **Ported and Go-recorded.** Go requires one container name
+    and calls `workspaceDown` (`internal/engine/workspace.go`): the container's
+    record lock `<state>/NAME.lock` (`flock` LOCK_EX|LOCK_NB; refusal
+    "another workspace up/down holds its lock"), the record lookup and "does
+    not exist" refusal, `systemctl --user stop UNIT` followed by `show` (the
+    stop is confirmed when `LoadState=not-found` or `ActiveState` is
+    `inactive`/`failed` with `MainPID=0`, else Go's "cannot confirm unit ...
+    stopped" line with the stop output and exit), the ignored `reset-failed`,
+    `folder -op ls -json` and `folder -op unlease -id FOLDER -pid PID` for each
+    attachment whose folder reply carries a lease, and the line `container
+    NAME is down (unit UNIT STATE); uppers kept: FOLDER ...` (`gone` when
+    ActiveState is empty). The golden records stdout, stderr, exit, every
+    control request, the exact systemctl argv and the on-disk state for 25
+    cases: argument and name refusals, busy lock, record/state errors, active,
+    inactive, failed, sticky, stop-fail, error and unknown units, folder reply
+    failures including malformed lease fields, another uid's record, and
+    missing systemctl.
     The daemon `client()` positional rewrite remains covered separately below.
-18. **`rm`** — **Excluded local front-end command: container removal requires workspace record,
-    systemd unit state, and folder release operations.** Go calls
-    `workspaceRmArgs`; this slice does not run or emulate container lifecycle
-    commands.
+18. **`rm`** — **Ported and Go-recorded.** Go calls `workspaceRmArgs`
+    (`internal/engine/workspace_rm.go`): `--discard`/`-discard` anywhere in
+    argv, the one-name usage and unknown-flag refusals, the container name
+    rule, the container lock, the record lookup and another uid's refusal,
+    the unit state through `systemctl --user show` (active, activating,
+    deactivating and reloading refused as running), the `folder -op ls -json`
+    lease and shadow refusals, `--discard`, `systemctl --user reset-failed`,
+    the `folder -op release -id FOLDER` calls in attachment order, the record
+    removal and the line naming gits kept and folders deleted. The golden
+    records stdout, stderr, exit, every control request, the scripted
+    systemctl's exact argv and the disk state for 42 cases.
 19. **`logs`** — **Ported and Go-recorded.** Go calls `workspaceLogsArgs`
     (`internal/engine/workspace_logs.go`): the argv and name rule refusals, the
     record lookup and another uid's refusal before opening its log, the log
@@ -120,11 +157,11 @@ is `wscore_client --program workspace -- <workspace args>`.  Its existing
     its descriptors, is in item 12; neither falls back to the generic relay.
 22. **`client()` argv rewrites and generic relay** — **Ported and
     Go-recorded.** The recorder proves positive and refusal cases for
-    `config` and `service-logs` (`down` is an excluded local front-end
-    command, item 17; `logs` is the ported local container command, item 19;
-    under `--program workspace` they are handled before any rewrite, as Go
-    also refuses `client("down")` from `workspaceCommand`); all recorded request
-    bytes are equal to Go.
+    `config` and `service-logs` (`down` is the ported local container command
+    of item 17; `logs` is the ported local container command, item 19; under
+    `--program workspace` they are handled before any rewrite, as Go also
+    calls `workspaceDown` from `workspaceCommand`); all recorded request bytes
+    are equal to Go.
 
 ## Port order
 

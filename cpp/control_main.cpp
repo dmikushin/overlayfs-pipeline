@@ -294,6 +294,14 @@ int main(int argc, char **argv) {
         }
         options.socket_path = cfg->control;
         options.config_path = daemon_config;
+        // Go's daemon serves from the loaded config: its audit log, state
+        // directory and timeouts are the document's (daemon.go setupLogging,
+        // runRequest).
+        options.log_file = cfg->log_file;
+        options.state_dir = cfg->state;
+        options.request_timeout_seconds = static_cast<int>(cfg->request_timeout_seconds);
+        options.cleanup_timeout_seconds = cfg->cleanup_timeout_seconds;
+        options.max_clients = cfg->max_clients > 0 ? cfg->max_clients : 1;
         return ws::control::serve(options);
     }
     for (int i = option_start; i < argc; ++i) {

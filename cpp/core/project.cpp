@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 
+#include "core/cancel_context.hpp"
 #include "core/control_protocol.hpp"
 #include "core/git_source.hpp"
 #include "core/json_go.hpp"
@@ -924,7 +925,8 @@ std::expected<void, IoError> save_project_state(const ProjectConfig &cfg, const 
                         project_state_bytes(record.file_text, record.epoch, record.down, record.owner, record.kind));
 }
 
-std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project) {
+std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg, const ProjectRecord &project,
+                                                       const CancelContext *ctx) {
     MissingRuntime out;
     if (project.file.path.empty()) {
         return out;
@@ -938,6 +940,11 @@ std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg,
         }
     }
 
+    // Go's walkRecords(ctx, sn): a gate whose context ended gets its error
+    // wrapped as the walk's failure instead of the records.
+    if (ctx != nullptr && ctx->done()) {
+        return fail(EINTR, "walk the plugin's snapshot records (" + cfg.socket + "): " + ctx->error());
+    }
     auto store = SnapshotStore::open_shared(cfg.layout.root);
     if (!store) {
         return std::unexpected(IoError{store.error().errno_value, store.error().text});
@@ -950,6 +957,9 @@ std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg,
     if (!walked) {
         return fail(walked.error().errno_value, "walk the plugin's snapshot records (" + cfg.socket + "): " +
                                                    walked.error().text);
+    }
+    if (ctx != nullptr && ctx->done()) {
+        return fail(EINTR, "walk the plugin's snapshot records (" + cfg.socket + "): " + ctx->error());
     }
 
     std::string generation;
@@ -969,10 +979,21 @@ std::expected<MissingRuntime, IoError> missing_runtime(const ProjectConfig &cfg,
         }
         generation = *got;
     } else if (project.kind.empty() || project.kind == "git") {
-        auto published = git_in_dir(project.repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
+        const auto git_ctx_error = [&]() {
+            return fail(EINTR, "git: find the generation of " + std::string(kPublishedRef) + " in " + project.repo +
+                                   ": " + ctx->error());
+        };
+        auto published = git_in_dir(project.repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)}, ctx);
+        if (ctx != nullptr && ctx->done()) {
+            return git_ctx_error();
+        }
         if (published) {
             auto history = git_in_dir(project.repo,
-                                      {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
+                                      {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"},
+                                      ctx);
+            if (ctx != nullptr && ctx->done()) {
+                return git_ctx_error();
+            }
             if (!history) {
                 return fail(history.error().errno_value, "git: find the generation of " + std::string(kPublishedRef) +
                                                              " in " + project.repo + ": " + history.error().to_string());
@@ -1592,6 +1613,11 @@ std::expected<ProjectOutcome, IoError> project_down(const ProjectConfig &cfg, st
                                   Attr::integer("released", *released)});
     }
     return out;
+}
+
+std::expected<UpLockHold, IoError> take_project_up_lock(const Layout &layout, std::string_view name,
+                                                        std::string_view what) {
+    return project_up_lock(layout, name, what);
 }
 
 } // namespace ws
