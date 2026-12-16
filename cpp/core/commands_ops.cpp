@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -484,30 +485,43 @@ struct Session {
     std::string op;
     std::string invocation = new_invocation_id();
     std::string request = sysx::get_env(kRequestEnv);
+    const EngineConfig &cfg;
+    bool audit = false;
 
-    explicit Session(std::string name) : op(std::move(name)) {}
+    Session(std::string name, const EngineConfig &config) : op(std::move(name)), cfg(config) {}
 
     std::string request_id() const { return request.empty() ? invocation : request; }
 
     /// main.go:134's logger.Error(err.Error(), "exit", code), with the
     /// attributes setupLogging's .With chain attaches (ops.go:140).
-    void failure(std::string_view message, int code) {
-        write_fd(STDERR_FILENO, slog_text_line(message,
-                                               {{"component", std::string(kProgramName)}, {"op", op},
-                                                {"request", request_id()}, {"invocation", invocation},
-                                                {"pid", std::to_string(static_cast<long>(::getpid()))},
-                                                {"exit", std::to_string(code)}}));
+    void write(std::string_view level, std::string_view message, const std::vector<Attr> &attrs, const EngineConfig &cfg) {
+        const std::string request = request_id();
+        const std::string pid = std::to_string(static_cast<long>(::getpid()));
+        std::vector<std::pair<std::string, std::string>> text = {
+            {"component", std::string(kProgramName)}, {"op", op}, {"request", request}, {"invocation", invocation}, {"pid", pid}};
+        for (const Attr &attr : attrs) {
+            text.emplace_back(attr.key, attr.kind == Attr::Kind::Int ? std::to_string(attr.i) : attr.text);
+        }
+        write_fd(STDERR_FILENO, slog_text_line(message, text, level));
+        if (!audit || cfg.log_file.empty()) return;
+        const LogIdentity identity{std::string(kProgramName), op, request, invocation, static_cast<int>(::getpid()), true};
+        const Level audit_level = level == "INFO" ? Level::Info : Level::Error;
+        std::string line = audit_json_record(identity, audit_level, message, attrs);
+        const std::string pid_field = "\"pid\":" + pid;
+        if (const std::size_t at = line.find(pid_field); at != std::string::npos) {
+            line.replace(at, pid_field.size(), "\"pid\":\"" + pid + "\"");
+        }
+        auto file = open_rotating_path(cfg.log_file, static_cast<int64_t>(cfg.log_max_bytes), static_cast<int>(cfg.log_keep),
+                                       kAuditLogMode, std::chrono::milliseconds{5000});
+        if (file) (void)ovl::sys::stdfs::write_all(file->as_raw_fd(), line);
     }
 
-    /// A record at LEVEL with ATTRS after the identity (the INFO records
-    /// pause and resume make).
-    void record(std::string_view level, std::string_view message,
-                const std::vector<std::pair<std::string, std::string>> &attrs) {
-        std::vector<std::pair<std::string, std::string>> all = {
-            {"component", std::string(kProgramName)}, {"op", op}, {"request", request_id()},
-            {"invocation", invocation}, {"pid", std::to_string(static_cast<long>(::getpid()))}};
-        all.insert(all.end(), attrs.begin(), attrs.end());
-        write_fd(STDERR_FILENO, slog_text_line(message, all, level));
+    void failure(std::string_view message, int code) {
+        write("ERROR", message, {Attr::integer("exit", code)}, cfg);
+    }
+
+    void record(std::string_view message, const std::vector<Attr> &attrs) {
+        write("INFO", message, attrs, cfg);
     }
 };
 
@@ -759,7 +773,7 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, cons
             session.failure("pause: " + text, kExitFailure);
             return kExitFailure;
         }
-        session.record("INFO", "admission paused", {{"reason", reason}});
+        session.record("admission paused", {Attr::str("reason", reason)});
         return 0;
     }
     const std::string path = join_path(cfg.state, "paused");
@@ -769,7 +783,7 @@ int run_pause_resume(bool pause, const EngineConfig &cfg, Session &session, cons
         session.failure("resume: " + go_path_error("remove", path, errno), kExitFailure);
         return kExitFailure;
     }
-    session.record("INFO", "admission resumed", {});
+    session.record("admission resumed", {});
     return 0;
 }
 
@@ -807,12 +821,12 @@ int run_check_state(const std::vector<std::string> &args) {
         }
         return *code;
     }
-    Session session("check-state");
     EngineConfig cfg;
     if (const std::string error = load_command_config(config_flag_value, cfg); !error.empty()) {
         early_failure(error, kExitFailure);
         return kExitFailure;
     }
+    Session session("check-state", cfg);
     if (!flags.positional.empty()) {
         session.failure("check-state takes no positional arguments", kExitUsage);
         return kExitUsage;
@@ -1567,12 +1581,13 @@ std::optional<int> dispatch_operator_command(std::string_view command, const std
         early_failure(error, code);
         return code;
     }
-    Session session{std::string(command)};
+    Session session{std::string(command), cfg};
     if (const auto format_error = check_state_format(cfg); format_error) {
         const int code = format_error->starts_with("state format: ") ? kExitFailure : kExitRefused;
         session.failure(*format_error, code);
         return code;
     }
+    session.audit = true;
     if (command == "pause") return run_pause_resume(true, cfg, session, flags.positional, reason);
     if (command == "resume") return run_pause_resume(false, cfg, session, flags.positional, reason);
     if (command == "project") return run_project(cfg, session, flags.positional, project_flag);
