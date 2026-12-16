@@ -215,3 +215,60 @@ state/.reserve/spare-3
 state/folders/
 state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
 state/format_version 1
+
+[recover-sock]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder x: plugin unresponsive: Stat timed out after 1 s" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder x: plugin unresponsive: Stat timed out after 1 s" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder x: plugin unresponsive: Stat timed out after 1 s","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.create {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "x", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+
+[recover-sock-busy]
+exit=0
+stdout=''
+stderr='time=<t> level=INFO msg="folder create recovery deferred: the folder is busy" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=x error="lock folder x lock (<fx>/state/locks/folder-x) not acquired within 0s; held by pid <n>"\n'
+audit='{"time":"<t>","level":"INFO","msg":"folder create recovery deferred: the folder is busy","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"x","error":"lock folder x lock (<fx>/state/locks/folder-x) not acquired within 0s; held by pid <n>"}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.create {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "x", "owner_uid":<n>}
+state/format_version 1
+state/locks/
+state/locks/folder-x
+
+[recover-sock-bad]
+exit=1
+stdout=''
+stderr='time=<t> level=ERROR msg="folder x: folder x: parse its create journal: json: cannot unmarshal string into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\ntime=<t> level=ERROR msg="folder x: folder x: parse its create journal: json: cannot unmarshal string into Go value of type engine.folderRecord" component=workspaced op=folder request=<id> invocation=<id> pid=<n> exit=1\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder x: folder x: parse its create journal: json: cannot unmarshal string into Go value of type engine.folderRecord","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"exit":1}\n'
+disk:
+state/.reserve/
+state/.reserve/audit-dropped
+state/.reserve/spare-0
+state/.reserve/spare-1
+state/.reserve/spare-2
+state/.reserve/spare-3
+state/folders/
+state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/x.create "garbage"
+state/format_version 1
+state/locks/
+state/locks/folder-x

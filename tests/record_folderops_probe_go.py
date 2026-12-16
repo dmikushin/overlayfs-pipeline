@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Record Go `folder -op` lease/recovery-free cases with their state trees.
 
-Derived from the STAGEPASS review probe (probe2.py). Only cases whose Go path
-starts no systemd unit and reaches no unported create/rechain/status/shadow/
-tick body are here: `ls` with a record and `status` of a record call
-folderUnitState, which runs systemd-run (folder.go hostCtl).
+Derived from the STAGEPASS review probe (probe2.py) and probe3.py. Only cases
+whose Go path starts no systemd unit and reaches no unported create/rechain/
+status/shadow/tick body are here: `ls` with a record and `status` of a record
+call folderUnitState, which runs systemd-run (folder.go hostCtl). The
+recover-sock cases bind a listening socket that never answers the readiness
+probe.
 """
-import argparse, fcntl, json, os, pathlib, re, shutil, subprocess, time
+import argparse, fcntl, json, os, pathlib, re, shutil, socket, subprocess, time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 PID = os.getpid()
@@ -29,14 +31,22 @@ def clean(text, fx):
     return text
 
 
-def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None):
+def fixture(fx, project_yaml="version: 1\nproject: p\npath: /source/p\n", lease=None, extra=None):
     state = fx / "state"; (state / "folders").mkdir(parents=True)
     (state / "format_version").write_text("1\n")
     (fx / "projects").mkdir()
-    (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
+    (fx / "config.json").write_text(json.dumps({"root": str(fx / "root"), "state": str(state), "view": str(fx / "view"), "projects": str(fx / "projects"), "socket": str(fx / "socket"), "control": str(fx / "control.sock"), "log_file": str(fx / "audit.jsonl"), "log_max_bytes": 1 << 20, "log_keep": 1, "checkpoint_depth": 2, "maintenance_every": 1, "lock_timeout_seconds": 1, "publication_wait_seconds": 1, "sweep_timeout_seconds": 1, "reap_interval_seconds": 1, "request_timeout_seconds": 1, "cleanup_timeout_seconds": 1, "readonly_plugin_timeout_seconds": 1, "max_clients": 1, "user_quota": "off", "project_paths": ["/source"]}) + "\n")
     (fx / "projects" / "p.json").write_text(json.dumps({"file": project_yaml, "epoch": 1, "down": False, "kind": "overlay"}) + "\n")
     rec = {"project": "p", "owner_gid": os.getegid(), "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": None}
     (state / "folders" / "leased.json").write_text(json.dumps(rec | {"id": "leased", "owner_uid": os.geteuid()} | ({"lease": lease} if lease else {})) + "\n")
+    if extra:
+        extra(fx, state, rec)
+
+
+def journal(name, body):
+    def make(fx, state, rec):
+        (state / "folders" / name).write_text(json.dumps(body(rec)) + "\n")
+    return make
 
 
 def snapshot(fx):
@@ -48,13 +58,20 @@ def snapshot(fx):
     return "\n".join(out)
 
 
-def run(binary, fx, cmd, env, hold=None):
+def run(binary, fx, cmd, env, hold=None, silent_socket=False):
     held = None
     if hold:
         (fx / "state" / "locks").mkdir(exist_ok=True)
         held = open(fx / "state" / "locks" / hold, "a+")
         fcntl.flock(held, fcntl.LOCK_EX)
+    server = None
+    if silent_socket:
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(fx / "socket"))
+        server.listen(8)
     r = subprocess.run([str(binary), "folder", "-config", str(fx / "config.json"), *cmd], cwd=REPO, env=os.environ | {"GO111MODULE": "on"} | env, text=True, capture_output=True, timeout=30)
+    if server:
+        server.close()
     if held:
         held.close()
     audit = (fx / "audit.jsonl").read_text() if (fx / "audit.jsonl").exists() else ""
@@ -63,15 +80,18 @@ def run(binary, fx, cmd, env, hold=None):
 
 live = {"pid": PID, "start": START, "uid": os.geteuid(), "label": "h", "at": "2026-12-16T00:00:00Z", "renewed": time.time_ns()}
 CASES = [
-    ("lease-json-renewed", ["-op", "lease", "-id", "leased", "-pid", str(PID), "-json"], {}, {}, None),
-    ("lease-prev-dead", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {"lease": live | {"pid": 999999999}}, None),
-    ("hostprocs-empty", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {"BUILD_SNAPSHOTTER_HOST_PROCS": ""}, {}, None),
-    ("idle-0-never-expires", ["-op", "lease", "-id", "leased", "-pid", str(os.getppid())], {}, {"lease": live | {"renewed": 1}, "project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  lease_idle_seconds: 0\n"}, None),
-    ("lock-busy-lease", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {}, "folder-leased"),
-    ("op-absent", ["-id", "leased"], {}, {}, None),
-    ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None),
-    ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None),
-    ("create-no-project", ["-op", "create", "-id", "x"], {}, {}, None),
+    ("lease-json-renewed", ["-op", "lease", "-id", "leased", "-pid", str(PID), "-json"], {}, {}, None, False),
+    ("lease-prev-dead", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {"lease": live | {"pid": 999999999}}, None, False),
+    ("hostprocs-empty", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {"BUILD_SNAPSHOTTER_HOST_PROCS": ""}, {}, None, False),
+    ("idle-0-never-expires", ["-op", "lease", "-id", "leased", "-pid", str(os.getppid())], {}, {"lease": live | {"renewed": 1}, "project_yaml": "version: 1\nproject: p\npath: /source/p\nfolder:\n  lease_idle_seconds: 0\n"}, None, False),
+    ("lock-busy-lease", ["-op", "lease", "-id", "leased", "-pid", str(PID)], {}, {}, "folder-leased", False),
+    ("op-absent", ["-id", "leased"], {}, {}, None, False),
+    ("unlease-dead-holder-peer", ["-op", "unlease", "-id", "leased"], {"BUILD_SNAPSHOTTER_PEER_PID": str(PID), "BUILD_SNAPSHOTTER_PEER_UID": str(os.geteuid())}, {"lease": live | {"pid": 999999999}}, None, False),
+    ("lease-pid-zero", ["-op", "lease", "-id", "leased", "-pid", "0"], {}, {}, None, False),
+    ("create-no-project", ["-op", "create", "-id", "x"], {}, {}, None, False),
+    ("recover-sock", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, None, True),
+    ("recover-sock-busy", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: r | {"id": "x", "owner_uid": os.geteuid()})}, "folder-x", True),
+    ("recover-sock-bad", ["-op", "recover"], {}, {"extra": journal("x.create", lambda r: "garbage")}, None, True),
 ]
 
 
@@ -91,11 +111,11 @@ def main() -> int:
         binary = out / "workspaced"
         subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=REPO, env=os.environ | {"GO111MODULE": "on"}, check=True)
     lines = []
-    for name, cmd, env, opts, hold in CASES:
+    for name, cmd, env, opts, hold, silent in CASES:
         fx = out / name
         fx.mkdir()
         fixture(fx, **opts)
-        lines.append(f"[{name}]\n" + run(binary, fx, cmd, env, hold))
+        lines.append(f"[{name}]\n" + run(binary, fx, cmd, env, hold, silent))
     recorded = "\n".join(lines)
     args.golden.write_text(recorded)
     if args.expected is not None:
