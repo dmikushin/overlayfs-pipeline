@@ -1390,12 +1390,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             reply_refused(precheck.exit, precheck.error, {});
             return;
         }
-        // R7: an operator's up takes over the project's restore.
+        // R7: an operator's up takes over the project's restore. daemon.go
+        // strictMountOwners returns the project name parsed from the request's
+        // project file (precheck_up's parsed project); takeOverRestore and
+        // releaseTakeOver are keyed on that name, not on a request flag.
+        const std::string takeover_project = precheck.project;
         if (!read.request.argv.empty() && read.request.argv[0] == "up" && read.fds.size() > 3 &&
-            !precheck.project.empty()) {
-            commands::take_over_restore(*loaded_config, precheck.project, daemon_audit);
+            !takeover_project.empty()) {
+            commands::take_over_restore(*loaded_config, takeover_project, daemon_audit);
             takeover_cfg = *loaded_config;
-            takeover_name = precheck.project;
+            takeover_name = takeover_project;
         }
     }
     Spawned child = spawn_request(options, peer, request_id, read.request, read.fds, kStubExit);

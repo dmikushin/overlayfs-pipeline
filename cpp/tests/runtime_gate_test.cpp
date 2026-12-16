@@ -1233,6 +1233,156 @@ void compare_formats(const ws::json::Value &formats, CaseCounter *cases) {
     }
 }
 
+struct TakeoverSummary {
+    StepResult first;
+    std::vector<std::string> daemon_log;
+    std::vector<std::string> audit;
+};
+
+bool send_up_with_project_file(const std::string &sock_path, const std::string &dir, int seq,
+                               const std::string &project_body) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_un addr {};
+    addr.sun_family = AF_UNIX;
+    if (sock_path.size() >= sizeof addr.sun_path) {
+        ::close(fd);
+        return false;
+    }
+    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
+        ::close(fd);
+        return false;
+    }
+    const std::vector<std::string> up_argv{"up", "-file-fd", "3"};
+    const std::string line = ws::json::Value::object({{"argv", ws::json::Value::strings(up_argv)}}).dump() + "\n";
+    std::vector<int> files;
+    for (const char *name : {"in", "out", "err"}) {
+        const std::string path = dir + "/" + name + "-" + std::to_string(seq) + "-" + std::to_string(::getpid());
+        files.push_back(::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600));
+    }
+    const std::string project_path = dir + "/projfile-" + std::to_string(seq) + "-" + std::to_string(::getpid());
+    write_bytes(project_path, project_body);
+    files.push_back(::open(project_path.c_str(), O_RDONLY | O_CLOEXEC));
+    if (std::any_of(files.begin(), files.end(), [](int f) { return f < 0; })) {
+        for (int f : files) {
+            if (f >= 0) {
+                ::close(f);
+            }
+        }
+        ::close(fd);
+        return false;
+    }
+    iovec iov {};
+    iov.iov_base = const_cast<char *>(line.data());
+    iov.iov_len = line.size();
+    msghdr msg {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    std::vector<char> control(CMSG_SPACE(files.size() * sizeof(int)));
+    msg.msg_control = control.data();
+    msg.msg_controllen = control.size();
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(files.size() * sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), files.data(), files.size() * sizeof(int));
+    const bool sent = ::sendmsg(fd, &msg, MSG_NOSIGNAL) == static_cast<ssize_t>(line.size());
+    ::close(fd);
+    for (int f : files) {
+        ::close(f);
+    }
+    return sent;
+}
+
+bool run_takeover_fixture(const std::string &root, const std::string &binary, ws::test::TestStarted &started,
+                          TakeoverSummary &out, std::string &failure) {
+    if (!init_fixture(root, binary, {"-restore-timeout", "30"})) {
+        failure = "init failed: " + read_bytes(root + "/init.log");
+        return false;
+    }
+    if (!make_project_fixture(root)) {
+        failure = "project fixture failed";
+        return false;
+    }
+    mkdirs(root + "/p/tag");
+    const std::string cfg = root + "/p/config.json";
+    const std::string good_cfg = read_bytes(cfg);
+    write_project_record(root, true);
+    const std::string sock = root + "/p/s/control.sock";
+    const std::string audit_path = root + "/p/audit.jsonl";
+    const std::vector<std::string> words{"folder", "-op", "create", "-project", "missing"};
+    pid_t daemon = spawn_child({binary, "daemon", "-config", cfg}, zoned_env(), root + "/p/daemon.log");
+    if (daemon < 0) {
+        failure = "daemon spawn failed";
+        return false;
+    }
+    started.add(daemon);
+    struct Guard {
+        pid_t *pid;
+        ~Guard() { stop_pid(*pid); }
+    } guard{&daemon};
+    if (!wait_ready_log(root + "/p/daemon.log", root, sock)) {
+        failure = "daemon did not serve:\n" + read_bytes(root + "/p/daemon.log");
+        return false;
+    }
+    if (::unlink(cfg.c_str()) != 0 || ::mkfifo(cfg.c_str(), 0600) != 0) {
+        failure = "config FIFO: " + std::string(std::strerror(errno));
+        return false;
+    }
+    write_project_record(root, false);
+    const Reply first = request_reply(sock, words, root + "/p/tag", 1);
+    if (!wait_for_file_contains(root + "/p/state/runtime/missing.json", "\"restoring\"", 15s)) {
+        failure = "the restore never recorded restoring:\n" + read_bytes(root + "/p/daemon.log");
+        return false;
+    }
+    track_fixture_restorers(root, started);
+    const std::string project_body =
+        "version: 1\nproject: missing\npath: " + root + "/src/missing\n";
+    if (!send_up_with_project_file(sock, root + "/p/tag", 2, project_body)) {
+        failure = "could not send the up request";
+        return false;
+    }
+    if (!wait_for_log(root + "/p/daemon.log", "up takes over", 20s)) {
+        failure = "the up request did not take over the restore:\n" + read_bytes(root + "/p/daemon.log");
+        return false;
+    }
+    if (!wait_for_file_contains(audit_path, "up takes over", 20s)) {
+        failure = "the takeover record never reached the audit log";
+        return false;
+    }
+    stop_pid(daemon);
+    // Unblock the restore-runtime and drop the FIFO for the next fixture.
+    {
+        const int fd = ::open(cfg.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            const char byte = 'x';
+            (void)::write(fd, &byte, 1);
+            ::close(fd);
+        }
+        ::usleep(300000);
+        (void)::unlink(cfg.c_str());
+        write_bytes(cfg, good_cfg);
+    }
+    out.first = StepResult{"first", first.exit, normalize_text(first.error, root, binary)};
+    const auto collect = [&](const std::string &text, std::vector<std::string> &into) {
+        std::size_t at = 0;
+        while (at <= text.size()) {
+            const std::size_t end = text.find('\n', at);
+            const std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            at = end == std::string::npos ? text.size() + 1 : end + 1;
+            if (line.find("up takes over") != std::string::npos) {
+                into.push_back(normalize_text(line, root, binary));
+            }
+        }
+    };
+    collect(read_bytes(root + "/p/daemon.log"), out.daemon_log);
+    collect(read_bytes(audit_path), out.audit);
+    return true;
+}
+
 bool go_build(const std::string &bin, const std::string &log) {
     std::vector<std::string> env = {"GO111MODULE=on"};
     for (const char *key : {"PATH", "HOME", "GOCACHE", "GOPATH", "GOROOT", "GOPROXY", "GOSUMDB"}) {
@@ -1341,6 +1491,49 @@ TEST(RuntimeGate, TimeoutFixtureMatchesGoGolden) {
                  cases.total + format_cases.total);
     EXPECT_EQ(cases.equal, cases.total);
     EXPECT_EQ(format_cases.equal, format_cases.total);
+}
+
+TEST(RuntimeGate, TakeoverNameMatchesGoGolden) {
+    // daemon.go:1231-1248 keys takeOverRestore on the project name
+    // strictMountOwners parsed out of the up request's project file.
+    ::setenv("TZ", "Europe/Berlin", 1);
+    ::tzset();
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string golden_text = read_bytes(std::string(WS_REPO) + "/tests/runtime_gate/takeover.golden.json");
+    ASSERT_FALSE(golden_text.empty());
+    const auto golden_value = ws::json::parse(golden_text);
+    ASSERT_TRUE(golden_value.has_value()) << golden_text;
+    TakeoverSummary golden;
+    if (const auto *first = golden_value->field("steps_first"); first != nullptr && first->is_object()) {
+        golden.first.name = "first";
+        golden.first.exit = static_cast<int>(json_int_field(*first, "exit"));
+        golden.first.error = json_string_field(*first, "error");
+    }
+    const auto list = [](const ws::json::Value *arr) {
+        std::vector<std::string> out;
+        if (arr != nullptr && arr->is_array()) {
+            for (const ws::json::Value &item : arr->array()) {
+                out.push_back(item.kind() == ws::json::Value::Kind::String ? item.str() : item.dump());
+            }
+        }
+        return out;
+    };
+    golden.daemon_log = list(golden_value->field("daemon_log"));
+    golden.audit = list(golden_value->field("audit"));
+
+    ws::test::TestStarted started;
+    std::string failure;
+    TakeoverSummary cpp_summary;
+    ASSERT_TRUE(run_takeover_fixture(dir.path() + "/c", WS_CONTROL, started, cpp_summary, failure))
+        << "cpp: " << failure;
+    CaseCounter cases;
+    cases.text("first.exit", std::to_string(golden.first.exit), std::to_string(cpp_summary.first.exit));
+    cases.text("first.error", golden.first.error, cpp_summary.first.error);
+    cases.words("daemon_log", golden.daemon_log, cpp_summary.daemon_log);
+    cases.words("audit", golden.audit, cpp_summary.audit);
+    std::fprintf(stderr, "RuntimeGateTakeover: golden rows equal=%zu/%zu\n", cases.equal, cases.total);
+    EXPECT_EQ(cases.equal, cases.total);
 }
 
 } // namespace
