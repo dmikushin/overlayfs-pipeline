@@ -4097,8 +4097,13 @@ int request_main(int argc, char **argv) {
             g_log_cfg = &*cfg;
         }
     }
-    g_request_id = sysx::get_env(control::kRequestEnv);
     g_invocation = control::new_request_id();
+    g_request_id = sysx::get_env(control::kRequestEnv);
+    if (g_request_id.empty()) {
+        // ops.go setupLogging gives an operator invocation its invocation id as
+        // requestID; only a daemon request brings an already assigned id.
+        g_request_id = g_invocation;
+    }
     g_op = command;
     // setupLogging's topOfRequest branch (ops.go): only daemon requests have
     // a request id and therefore an id line; operator invocations do not.
