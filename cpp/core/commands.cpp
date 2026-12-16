@@ -3857,10 +3857,6 @@ int cmd_remove(const EngineConfig &cfg, const RequestFlagSet &flags) {
     }
     const bool apply = flags.bools.count("apply") != 0 && flags.bools.at("apply");
     const std::string &snapshot = flags.positional[0];
-    auto plugin = dial_snapshot_plugin(cfg.socket, cfg.readonly_plugin_timeout_seconds);
-    if (!plugin) {
-        return fail_with(plugin.error());
-    }
     GcSweepConfig remove_cfg;
     remove_cfg.root = cfg.root;
     remove_cfg.state = cfg.state;
@@ -4138,6 +4134,15 @@ int dispatch_main(int argc, char **argv) {
         log_error(format_code);
         return format_code;
     }
+    // Go dials before the command switch, so these commands report an absent
+    // plugin before their command-specific positional or filesystem checks.
+    if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
+        if (auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds); !plugin) {
+            g_last_error = plugin.error();
+            log_error(kExitFailure);
+            return kExitFailure;
+        }
+    }
     int code = kExitFailure;
     if (command == "status") {
         code = cmd_status(*cfg, args);
@@ -4163,16 +4168,11 @@ int dispatch_main(int argc, char **argv) {
         }
         return 0;
     } else if (command == "sweep") {
-        auto plugin = dial_snapshot_plugin(cfg->socket, cfg->readonly_plugin_timeout_seconds);
-        if (!plugin) {
-            code = fail_with(plugin.error());
-        } else {
-            std::vector<std::string> request;
-            request.push_back(command);
-            request.insert(request.end(), args.begin(), args.end());
-            code = cmd_sweep(request);
-            g_recorded = true;
-        }
+        std::vector<std::string> request;
+        request.push_back(command);
+        request.insert(request.end(), args.begin(), args.end());
+        code = cmd_sweep(request);
+        g_recorded = true;
     } else if (ws::request::handles(command)) {
         std::vector<std::string> updown_argv;
         updown_argv.push_back(command);
