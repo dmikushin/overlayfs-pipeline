@@ -9,11 +9,14 @@
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <fstream>
 #include <string>
+#include <type_traits>
 
 #ifndef WS_FORMATS_DIR
 #error "WS_FORMATS_DIR"
@@ -412,4 +415,34 @@ TEST(FolderRepo, GitChildLeadsItsOwnSession) {
     const std::string seen = ws::test::read_file(env_path);
     EXPECT_NE(seen.find("WS_R13_MARKER=present"), std::string::npos) << seen;
     EXPECT_EQ(seen.find("WS_R13_PARENT_ONLY"), std::string::npos) << seen;
+}
+
+// The objects lock owns one descriptor until it is destroyed. Returning it
+// from lock_objects must move, not copy: a copy would close the lock fd when
+// the temporary dies (dropping the flock while the owner still runs), and the
+// surviving copy's destructor would close the same fd number a second time,
+// hitting whatever another thread has since opened there (the audit helper's
+// stdout pipe, measured in
+// AgentServer.DeliveryToWaitingFolderKicksTheFolderPassMatchesGo).
+TEST(FolderRepo, ObjectsLockIsMoveOnlyAndHeldUntilDestroyed) {
+    static_assert(!std::is_copy_constructible_v<ws::ObjectsLock>);
+    static_assert(!std::is_copy_assignable_v<ws::ObjectsLock>);
+    static_assert(std::is_move_constructible_v<ws::ObjectsLock>);
+    ws::test::TempDir dir;
+    const std::string repo = dir("objects");
+    {
+        auto held = ws::lock_objects(repo);
+        ASSERT_TRUE(held) << held.error().to_string();
+        EXPECT_GE(::fcntl(held->fd, F_GETFD), 0) << "the lock fd was closed before the lock was released";
+        const int probe = ::open((repo + ".objects-lock").c_str(), O_RDWR | O_CLOEXEC);
+        ASSERT_GE(probe, 0);
+        EXPECT_EQ(::flock(probe, LOCK_EX | LOCK_NB), -1) << "the objects lock is not held while its owner lives";
+        EXPECT_EQ(errno, EWOULDBLOCK);
+        ::close(probe);
+    }
+    // Destroying the owner releases the flock: a fresh lock succeeds.
+    auto again = ws::lock_objects(repo);
+    ASSERT_TRUE(again) << again.error().to_string();
+    ws::ObjectsLock moved = std::move(*again);
+    EXPECT_GE(::fcntl(moved.fd, F_GETFD), 0);
 }

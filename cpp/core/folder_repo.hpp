@@ -149,13 +149,30 @@ std::expected<void, IoError> copy_objects_to(std::string_view src, std::string_v
 /// exclusively, released by the destructor. removeShadowRepo unlinks the file
 /// while holding it, so after the unbounded flock the locked inode is checked
 /// to be the one at the path, and the lock is taken again on the new file when
-/// it is not.
+/// it is not. The lock owns its descriptor and never copies: a copy would
+/// close the fd twice, the second time closing whatever number another thread
+/// has opened there since (the audit helper's stdout pipe, measured).
 struct ObjectsLock {
     int fd = -1;
-    ~ObjectsLock() {
+    ObjectsLock() = default;
+    explicit ObjectsLock(int raw) : fd(raw) {}
+    ObjectsLock(const ObjectsLock &) = delete;
+    ObjectsLock &operator=(const ObjectsLock &) = delete;
+    ObjectsLock(ObjectsLock &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    ObjectsLock &operator=(ObjectsLock &&other) noexcept {
+        if (this != &other) {
+            release();
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
+    ~ObjectsLock() { release(); }
+    void release() {
         if (fd >= 0) {
             ::flock(fd, LOCK_UN);
             ::close(fd);
+            fd = -1;
         }
     }
 };
