@@ -75,6 +75,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ws::control {
@@ -1249,8 +1250,29 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     unread.release();
     struct FdCloser {
         std::vector<int> *fds;
-        ~FdCloser() { close_fds(*fds); }
-    } fds{&read.fds};
+        explicit FdCloser(std::vector<int> *closing) : fds(closing) {}
+        FdCloser(const FdCloser &) = delete;
+        FdCloser &operator=(const FdCloser &) = delete;
+        FdCloser(FdCloser &&other) noexcept : fds(other.fds) { other.fds = nullptr; }
+        FdCloser &operator=(FdCloser &&other) noexcept {
+            if (this != &other) {
+                if (fds != nullptr) {
+                    close_fds(*fds);
+                }
+                fds = other.fds;
+                other.fds = nullptr;
+            }
+            return *this;
+        }
+        ~FdCloser() {
+            if (fds != nullptr) {
+                close_fds(*fds);
+            }
+        }
+    };
+    static_assert(!std::is_copy_constructible_v<FdCloser>);
+    static_assert(std::is_move_constructible_v<FdCloser>);
+    FdCloser fds{&read.fds};
     auto reply = [&](Reply body) {
         body.request = request_id;
         (void)write_reply(fd, body, options.request_timeout_seconds);
