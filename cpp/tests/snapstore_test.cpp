@@ -9,8 +9,11 @@
 #include <sys/stat.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <regex>
 #include <string>
+#include <thread>
 
 #include "core/archive_admission.hpp"
 #include "core/archive_snapshot.hpp"
@@ -432,12 +435,15 @@ TEST(Snapstore, UsageFailsOnAnUnreadableEntryLikeGo) {
     EXPECT_FALSE(usage) << "usage counted past an unreadable directory";
 }
 
-// The Go-recorded usage bound texts (tests/snapstore/go-values.golden): Go's
-// store.Usage ctx deadline is "context deadline exceeded" (git_base.go:57 and
-// overlay_base.go:486 pass WarmSize's rctx), and readOnly.Usage names the
-// operation plus list's wrap (main.go:648, gc.go:434). The fixture blocks
-// Usage in metadata.lock's flock, a store that cannot answer.
-TEST(Snapstore, UsageBoundReturnsGoTimeoutTextWithinTheBound) {
+// Go's store.Usage against the real store (tests/snapstore/go-values.golden,
+// recorded from the real store through record_go_values_test.go): ctx is
+// checked at entry ("context deadline exceeded") and per walked entry, but the
+// metadata.lock flock is plain. A 1 s readOnly bound with the lock held stays
+// blocked past the deadline and answers with the record once the lock frees
+// (reviewer probe: blocked past 5 s, then usage={Inodes:0 Size:7} err=<nil>).
+// readOnly.bound relabels only an error whose child context has expired, and
+// list wraps it (main.go:625-648, gc.go:434).
+TEST(Snapstore, UsageWaitsInTheStoreLockAndBoundsOnlyAnExpiredContext) {
     ws::test::TempDir dir;
     auto store = must_open(dir.path());
     auto mounts = store.prepare("active", "");
@@ -465,17 +471,38 @@ TEST(Snapstore, UsageBoundReturnsGoTimeoutTextWithinTheBound) {
     EXPECT_EQ(immediate.error().text, snapstore_go_value("usage_deadline"));
     EXPECT_EQ(immediate.error().errno_value, ETIMEDOUT);
 
+    // A deadline that passes while usage waits in flock does not end the call:
+    // Go checks ctx only at entry and per walked entry, and a committed
+    // snapshot's usage never walks, so the record comes back after unlock.
     ws::CancelContext bound;
     bound.has_deadline = true;
-    bound.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
-    const auto started = std::chrono::steady_clock::now();
-    auto timed = store.usage("blocked", &bound);
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
-    ASSERT_FALSE(timed);
-    EXPECT_EQ(timed.error().text, snapstore_go_value("usage_deadline"));
-    EXPECT_EQ(timed.error().errno_value, ETIMEDOUT);
-    EXPECT_LT(elapsed.count(), 1000) << "blocked usage held its caller " << elapsed.count() << " ms past a 150 ms bound";
+    bound.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool finished = false;
+    std::expected<ws::SnapUsage, ws::SnapError> blocked = ws::SnapUsage{};
+    std::thread worker([&] {
+        auto got = store.usage("blocked", &bound);
+        std::lock_guard<std::mutex> lock(mu);
+        blocked = std::move(got);
+        finished = true;
+        cv.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        const bool returned_while_locked = cv.wait_for(lock, std::chrono::milliseconds(400), [&] { return finished; });
+        EXPECT_FALSE(returned_while_locked) << "usage returned while metadata.lock was held; Go waits in flock";
+    }
+    EXPECT_TRUE(bound.done()) << "the deadline passed while usage waited";
+    ASSERT_EQ(::flock(holder.fd, LOCK_UN), 0);
+    ASSERT_EQ(::close(holder.fd), 0);
+    holder.fd = -1;
+    worker.join();
+    ASSERT_TRUE(blocked) << blocked.error().text;
+    auto plain = store.usage("blocked");
+    ASSERT_TRUE(plain) << plain.error().text;
+    EXPECT_EQ(blocked->size, plain->size);
+    EXPECT_EQ(blocked->inodes, plain->inodes);
 
     ws::CancelContext parent;
     parent.has_deadline = true;

@@ -10,21 +10,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
-
-// blockingUsageSnapshotter blocks Usage until its context ends, as a plugin
-// that accepts a call and never answers does. Walk names one snapshot so
-// list(ctx, readOnly{...}, true) reaches Usage.
-type blockingUsageSnapshotter struct{ Snapshotter }
-
-func (blockingUsageSnapshotter) Walk(ctx context.Context, fn WalkFunc, _ ...string) error {
-	return fn(ctx, Info{Name: "blocked", Kind: KindCommitted})
-}
-
-func (blockingUsageSnapshotter) Usage(ctx context.Context, _ string) (Usage, error) {
-	<-ctx.Done()
-	return Usage{}, ctx.Err()
-}
 
 func TestRecordSnapstoreGoValues(t *testing.T) {
 	out := os.Getenv("SNAPSTORE_GOLDEN")
@@ -47,21 +35,45 @@ func TestRecordSnapstoreGoValues(t *testing.T) {
 		{ID: "3", Name: "flat-tip", Kind: "committed", Size: 13, Created: 303},
 	}}))
 	ctx := context.Background()
-	// store.Usage's ctx boundary: an expired deadline fails at entry with
-	// context.DeadlineExceeded's text, as WarmSize's rctx does.
+	// store.Usage's ctx boundary, recorded against a real store: an expired
+	// deadline fails at entry with context.DeadlineExceeded's text, as
+	// WarmSize's rctx does.
+	boundRoot := filepath.Join(root, "bound")
+	bs, err := openMeta(boundRoot)
+	must(err)
+	defer bs.Close()
+	must(bs.saveMeta(&metaDoc{Version: metaVersion, Snaps: []snapRec{
+		{ID: "1", Name: "blocked", Kind: "committed", Size: 7, Created: 101},
+	}}))
 	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancelExpired()
-	_, expiredUsage := s.Usage(expiredCtx, "base")
+	_, expiredUsage := bs.Usage(expiredCtx, "blocked")
 	if expiredUsage == nil {
 		t.Fatal("Usage with an expired context answered")
 	}
-	// readOnly.Usage (main.go:648) bounds a blocking Usage with its timeout
-	// and names the operation; list (gc.go:434) wraps that error.
-	_, boundUsage := readOnly{blockingUsageSnapshotter{}, time.Second}.Usage(context.Background(), "blocked")
+	// readOnly.bound (main.go:625-638) relabels only an error whose child
+	// context has expired; with the same already-expired parent the real
+	// store's entry check supplies that error, named by the bound.
+	_, boundUsage := readOnly{bs, time.Second}.Usage(expiredCtx, "blocked")
 	if boundUsage == nil {
 		t.Fatal("bounded Usage answered")
 	}
-	listBound := list(context.Background(), readOnly{blockingUsageSnapshotter{}, time.Second}, true)
+	// list wraps readOnly.Usage's error (gc.go:434). Holding metadata.lock
+	// makes Walk's withMeta wait in flock; the parent deadline passes while
+	// it waits; after unlock Walk returns the snapshot (Go's store.Walk does
+	// not re-check ctx after withMeta), then Usage's bound child is already
+	// expired and store.Usage fails its entry check.
+	lock, err := os.OpenFile(filepath.Join(boundRoot, metaLockName), os.O_CREATE|os.O_RDWR, 0600)
+	must(err)
+	must(unix.Flock(int(lock.Fd()), unix.LOCK_EX))
+	boundCtx, cancelBound := context.WithDeadline(context.Background(), time.Now().Add(200*time.Millisecond))
+	listDone := make(chan error, 1)
+	go func() { listDone <- list(boundCtx, readOnly{bs, time.Second}, true) }()
+	time.Sleep(400 * time.Millisecond)
+	must(unix.Flock(int(lock.Fd()), unix.LOCK_UN))
+	must(lock.Close())
+	listBound := <-listDone
+	cancelBound()
 	if listBound == nil {
 		t.Fatal("bounded list answered")
 	}
