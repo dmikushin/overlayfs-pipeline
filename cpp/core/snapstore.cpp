@@ -11,20 +11,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cctype>
 #include <cerrno>
-#include <chrono>
 #include <climits>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include "core/cancel_context.hpp"
@@ -373,9 +367,6 @@ std::expected<void, SnapError> mkdir_mode(const std::string &path, mode_t mode) 
 }
 
 std::expected<SnapUsage, SnapError> disk_usage(const std::string &root, const CancelContext *ctx = nullptr) {
-    if (ctx != nullptr && ctx->done()) {
-        return std::unexpected(context_error(*ctx));
-    }
     auto root_st = ovl::sys::stdfs::symlink_metadata(root);
     if (!root_st) {
         return std::unexpected(
@@ -1045,62 +1036,11 @@ std::expected<SnapInfo, SnapError> SnapshotStore::stat(std::string_view key) {
 }
 
 std::expected<SnapUsage, SnapError> SnapshotStore::usage(std::string_view key, const CancelContext *ctx) {
-    if (ctx == nullptr || (!ctx->has_deadline && ctx->cancelled == nullptr)) {
-        return usage_impl(key, nullptr);
-    }
-    if (ctx->done()) {
-        return std::unexpected(context_error(*ctx));
-    }
-    // The bounded call runs on its own thread, the pattern of bounded_fs
-    // (commands.cpp:8711): a store blocked in flock or on a hung filesystem
-    // holds that thread, not the caller, and every caller past the bound gets
-    // ctx's own error. The call is abandoned, not cancelled, so the worker
-    // owns its copy of the store and stops at the next ctx check once the
-    // waiter returns.
-    struct UsageSlot {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool done = false;
-        std::expected<SnapUsage, SnapError> result = SnapUsage{};
-    };
-    auto slot = std::make_shared<UsageSlot>();
-    auto abandoned = std::make_shared<std::atomic<bool>>(false);
-    CancelContext worker_ctx;
-    worker_ctx.has_deadline = ctx->has_deadline;
-    worker_ctx.deadline = ctx->deadline;
-    worker_ctx.cancelled = abandoned.get();
-    std::string root = root_;
-    std::string name(key);
-    std::thread([slot, abandoned, root = std::move(root), name = std::move(name), worker_ctx]() {
-        SnapshotStore local;
-        local.root_ = root;
-        auto result = local.usage_impl(name, &worker_ctx);
-        {
-            std::lock_guard<std::mutex> lock(slot->mu);
-            slot->result = std::move(result);
-            slot->done = true;
-        }
-        slot->cv.notify_all();
-    }).detach();
-    std::unique_lock<std::mutex> lock(slot->mu);
-    for (;;) {
-        const bool finished = ctx->cancelled != nullptr
-                                  ? slot->cv.wait_for(lock, std::chrono::milliseconds(10), [&] { return slot->done; })
-                                  : slot->cv.wait_until(lock, ctx->deadline, [&] { return slot->done; });
-        if (finished) {
-            return std::move(slot->result);
-        }
-        if (ctx->done()) {
-            abandoned->store(true);
-            if (slot->done) {
-                return std::move(slot->result);
-            }
-            return std::unexpected(context_error(*ctx));
-        }
-    }
-}
-
-std::expected<SnapUsage, SnapError> SnapshotStore::usage_impl(std::string_view key, const CancelContext *ctx) {
+    // Go's store.Usage (snapstore.go:428) is synchronous: ctx is checked at
+    // entry and, for an active snapshot, per walked entry in diskUsage
+    // (snapstore.go:752-757). with_lock's flock (snapstore_txn.go:18) takes
+    // no ctx, so a store blocked on metadata.lock holds its caller until the
+    // lock is released, then answers with the record.
     if (ctx != nullptr && ctx->done()) {
         return std::unexpected(context_error(*ctx));
     }

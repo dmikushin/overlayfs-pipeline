@@ -4314,8 +4314,10 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
 std::expected<SnapUsage, SnapError> read_only_usage(SnapshotStore &store, std::string_view key,
                                                     int64_t timeout_seconds, const CancelContext *parent) {
     // readOnly.bound (main.go:625-638): context.WithTimeout(parent, r.timeout)
-    // around the Usage call, and a call that hits the deadline fails naming
-    // the operation: "plugin unresponsive: Usage KEY timed out after N s".
+    // around a synchronous Usage call. It relabels only an error that is
+    // already present when the child context has expired; a call blocked in
+    // the store's plain flock is not interrupted, as in Go:
+    // "plugin unresponsive: Usage KEY timed out after N s".
     CancelContext ctx;
     ctx.has_deadline = true;
     ctx.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
