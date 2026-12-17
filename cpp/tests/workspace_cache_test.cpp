@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <type_traits>
+#include <utility>
 
 namespace {
 
@@ -42,16 +44,39 @@ public:
         std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
         EXPECT_EQ(::bind(fd_, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0) << std::strerror(errno);
     }
-    ~UnixSocket() {
+    UnixSocket(const UnixSocket &) = delete;
+    UnixSocket &operator=(const UnixSocket &) = delete;
+    UnixSocket(UnixSocket &&other) noexcept : path_(std::move(other.path_)), fd_(other.fd_) {
+        other.path_.clear();
+        other.fd_ = -1;
+    }
+    UnixSocket &operator=(UnixSocket &&other) noexcept {
+        if (this != &other) {
+            release();
+            path_ = std::move(other.path_);
+            fd_ = other.fd_;
+            other.path_.clear();
+            other.fd_ = -1;
+        }
+        return *this;
+    }
+    ~UnixSocket() { release(); }
+    void release() {
         if (fd_ >= 0) {
             ::close(fd_);
+            fd_ = -1;
         }
-        ::unlink(path_.c_str());
+        if (!path_.empty()) {
+            ::unlink(path_.c_str());
+            path_.clear();
+        }
     }
 private:
     std::string path_;
     int fd_;
 };
+static_assert(!std::is_copy_constructible_v<UnixSocket>);
+static_assert(std::is_move_constructible_v<UnixSocket>);
 
 TEST(WorkspaceCache, CreateDuplicateRefusalsAndRemoveMatchGoRecorder) {
     ws::test::TempDir dir;
