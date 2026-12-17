@@ -25,6 +25,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ws::agent {
@@ -238,7 +239,26 @@ struct Delivery {
     std::vector<std::string> tips;
     int exit_code = 1;
     std::string error;
+    Delivery() = default;
+    Delivery(const Delivery &) = delete;
+    Delivery &operator=(const Delivery &) = delete;
+    Delivery(Delivery &&other) noexcept
+        : fd(other.fd), tips(std::move(other.tips)), exit_code(other.exit_code), error(std::move(other.error)) {
+        other.fd = -1;
+    }
+    Delivery &operator=(Delivery &&other) noexcept {
+        if (this != &other) {
+            fd = other.fd;
+            tips = std::move(other.tips);
+            exit_code = other.exit_code;
+            error = std::move(other.error);
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<Delivery>);
+static_assert(std::is_move_constructible_v<Delivery>);
 
 // clientDelivery (folder_agent.go:759): the pack a pack-bearing request carries
 // and the tips it completes, less what the folder's recorded head reaches.
