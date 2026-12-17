@@ -50,6 +50,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -8194,7 +8195,30 @@ struct SpawnedRestore {
     int out_fd = -1;
     int err_fd = -1;
     std::string error;
+    SpawnedRestore() = default;
+    SpawnedRestore(const SpawnedRestore &) = delete;
+    SpawnedRestore &operator=(const SpawnedRestore &) = delete;
+    SpawnedRestore(SpawnedRestore &&other) noexcept
+        : pid(other.pid), out_fd(other.out_fd), err_fd(other.err_fd), error(std::move(other.error)) {
+        other.pid = -1;
+        other.out_fd = -1;
+        other.err_fd = -1;
+    }
+    SpawnedRestore &operator=(SpawnedRestore &&other) noexcept {
+        if (this != &other) {
+            pid = other.pid;
+            out_fd = other.out_fd;
+            err_fd = other.err_fd;
+            error = std::move(other.error);
+            other.pid = -1;
+            other.out_fd = -1;
+            other.err_fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<SpawnedRestore>);
+static_assert(std::is_move_constructible_v<SpawnedRestore>);
 
 /// exec.Command's fork/exec for the restore's supervisor: stdout and stderr
 /// are pipes, stdin is /dev/null, the child becomes a session leader and gets

@@ -38,6 +38,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -485,12 +486,35 @@ bool apply_minimal_root(const Isolation &isolation) {
     };
     std::vector<PivotSource> sources;
     std::vector<int> opened;
+    // PivotSource.fd is a borrowed alias of an entry in opened, not an owner:
+    // CloseFds below closes each descriptor once when the pivot scope ends.
     struct CloseFds {
-        std::vector<int> &fds;
-        ~CloseFds() {
-            for (const int fd : fds) ::close(fd);
+        std::vector<int> *fds;
+        explicit CloseFds(std::vector<int> &owned) : fds(&owned) {}
+        CloseFds(const CloseFds &) = delete;
+        CloseFds &operator=(const CloseFds &) = delete;
+        CloseFds(CloseFds &&other) noexcept : fds(other.fds) { other.fds = nullptr; }
+        CloseFds &operator=(CloseFds &&other) noexcept {
+            if (this != &other) {
+                release();
+                fds = other.fds;
+                other.fds = nullptr;
+            }
+            return *this;
         }
-    } closer{opened};
+        ~CloseFds() { release(); }
+        void release() noexcept {
+            if (fds != nullptr) {
+                for (const int fd : *fds) {
+                    ::close(fd);
+                }
+                fds = nullptr;
+            }
+        }
+    };
+    static_assert(!std::is_copy_constructible_v<CloseFds>);
+    static_assert(std::is_move_constructible_v<CloseFds>);
+    CloseFds closer{opened};
     const auto add = [&](const std::string &dir, bool writable, bool single, bool file) {
         std::string link;
         if (!file && read_link(dir, link)) {
