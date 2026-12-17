@@ -37,6 +37,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <type_traits>
 
 extern char **environ;
 
@@ -649,6 +650,19 @@ std::expected<std::vector<std::string>, IoError> git_state_missing(Take &s, std:
 
 struct HeldMount {
     std::string path;
+    HeldMount() = default;
+    explicit HeldMount(std::string p) : path(std::move(p)) {}
+    HeldMount(const HeldMount &) = delete;
+    HeldMount &operator=(const HeldMount &) = delete;
+    HeldMount(HeldMount &&other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    HeldMount &operator=(HeldMount &&other) noexcept {
+        if (this != &other) {
+            release();
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
     ~HeldMount() {
         if (!path.empty()) {
             (void)unmount_quiet(path);
@@ -661,6 +675,8 @@ struct HeldMount {
         }
     }
 };
+static_assert(!std::is_copy_constructible_v<HeldMount>);
+static_assert(!std::is_copy_assignable_v<HeldMount>);
 
 std::expected<ShadowReport, IoError> take_shadow(Take &s) {
     ShadowReport rep;
