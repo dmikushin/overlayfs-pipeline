@@ -12,6 +12,50 @@
     "stderr": "flag provided but not defined: -bogus\nUsage of agent:\ntime=TIME level=ERROR msg=\"flag provided but not defined: -bogus\" component=workspace op=agent request=ID invocation=ID pid=PID exit=2\n",
     "stdout": ""
   },
+  "agent-cancel-status-sigterm": {
+    "agent": [
+      {
+        "fds": 3,
+        "frame": "{\"argv\":[\"status\"]}\n",
+        "payloads": []
+      }
+    ],
+    "disk": [
+      "gate.go",
+      "gate.seen",
+      "tmp/"
+    ],
+    "exit": 1,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\ntime=TIME level=INFO msg=cancelled component=workspace op=agent request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
+  "agent-cancel-sync-sigterm": {
+    "agent": [
+      {
+        "fds": 4,
+        "frame": "{\"argv\":[\"sync\"]}\n",
+        "payloads": [
+          "UEFDSwAAAAIAAAAAAp0IgjvYqOq1EK1qx1yCPP0+0x4="
+        ]
+      }
+    ],
+    "disk": [
+      "gate.go",
+      "gate.seen",
+      "tmp/"
+    ],
+    "exit": 1,
+    "head_file": null,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository (or any of the parent directories): .git\ntime=TIME level=INFO msg=cancelled component=workspace op=agent request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
   "agent-connect-missing": {
     "agent": [],
     "disk": [

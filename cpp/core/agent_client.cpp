@@ -380,7 +380,7 @@ Delivery pack_delivery(const std::string &gitdir, const std::vector<std::string>
 
 } // namespace
 
-Outcome run(control::Program program, std::vector<std::string> args) {
+Outcome run(control::Program program, std::vector<std::string> args, bool (*cancelled)()) {
     if (args.empty()) {
         return Outcome{2, std::string(kUsage)};
     }
@@ -397,6 +397,7 @@ Outcome run(control::Program program, std::vector<std::string> args) {
     control::Call call;
     call.program = program;
     call.argv = args;
+    call.cancelled = cancelled;
     int pack = -1;
     if (needs_pack(args)) {
         if (in_repo) {

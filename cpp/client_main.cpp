@@ -2458,9 +2458,14 @@ int workspace_agent_command(const std::vector<std::string> &args) {
         report_workspace_error(flags.error(), 2, "agent");
         return 2;
     }
-    const ws::agent::Outcome outcome = ws::agent::run(ws::control::Program::Workspace, flags.args());
+    const ws::agent::Outcome outcome =
+        ws::agent::run(ws::control::Program::Workspace, flags.args(), &control_call_cancelled);
     if (!outcome.error.empty()) {
-        report_workspace_error(outcome.error, outcome.exit_code, "agent");
+        if (control_call_cancelled()) {
+            report_workspace_cancelled(outcome.error, outcome.exit_code, "agent");
+        } else {
+            report_workspace_error(outcome.error, outcome.exit_code, "agent");
+        }
     }
     return outcome.exit_code;
 }

@@ -225,20 +225,24 @@ in-flight control call and the command reports Go's `cancelled` line and exit.
      control replies, 587-case golden); existing `git-*` and `overlay-*`
      goldens stayed equal.
 
-### Step 3 (later slice): `agent` route
+### Step 3 (done in this slice): `agent` route
 
 4. **`workspace agent`**
    - Go: `folder_agent.go:691-746` (`callRequestReply(ctx, ...)` at `:733`);
      `op=agent` (`workspace_command.go:82`).
-   - C++: `cpp/core/agent_client.cpp:414` calls `control::call` without a
-     cancel predicate; `workspace_agent_command` (`:2432-2446`) reports errors
-     with `report_workspace_error(..., "agent")`, never the `cancelled` line.
-   - Fix: pass the process predicate into `ws::agent::run`'s `Call` (or a
-     cancellation predicate parameter) and report the Go `cancelled` line with
-     `op=agent` and exit 1 when the agent reply was interrupted.
-   - Go-recorded case (to record in that slice): `cancel-agent-sigterm` (SIGTERM
-     during a gated `agent sync` / `agent status` reply); existing `agent-*`
-     goldens stay equal.
+   - C++ before this step: `cpp/core/agent_client.cpp:414` called
+     `control::call` without a cancel predicate; `workspace_agent_command`
+     reported errors with `report_workspace_error(..., "agent")`, never the
+     `cancelled` line.
+   - Fix (ported): `ws::agent::run` takes an optional `cancelled` predicate
+     (default null for the standalone workspaced agent binary) and sets it on
+     its `control::Call`; `workspace_agent_command` passes
+     `&control_call_cancelled` and reports the Go `cancelled` line with
+     `op=agent` when the reply was interrupted (else the `ERROR` line); exit 1.
+   - Go-recorded cases (recorded in this slice): `agent-cancel-status-sigterm`
+     and `agent-cancel-sync-sigterm` (SIGTERM during gated `agent status` /
+     `agent sync` replies, 589-case golden); existing `agent-*` goldens stayed
+     equal.
 
 ### Step 4 (later slice): local container commands `ps`/`down`/`rm`/`logs`
 

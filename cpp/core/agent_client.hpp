@@ -24,7 +24,9 @@ struct Outcome {
 /// the folder's agent channel ($BUILD_SNAPSHOTTER_AGENT, default
 /// /run/agent.sock), records the folder head, and returns the reply's exit
 /// status. PROGRAM names the dialing program in control-socket errors.
-Outcome run(control::Program program, std::vector<std::string> args);
+/// CANCELLED is Go's process-wide ctx predicate for callRequestReply
+/// (folder_agent.go:733); null means no cancellation.
+Outcome run(control::Program program, std::vector<std::string> args, bool (*cancelled)() = nullptr);
 
 /// `workspaced agent OP ...`: the daemon's own program name and logger on top
 /// of run().

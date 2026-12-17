@@ -335,6 +335,11 @@ CASES = [
     ("agent-undelete-paths", ["agent", "undelete", "a.txt", "dir/b.txt"]),
     ("agent-undelete-dash", ["agent", "undelete", "--", "-x"]),
     ("agent-connect-missing", ["agent", "status"]),
+    # WSSIGNAL step 3 (tests/WSSIGNAL-PLAN.md): the agent channel is one more
+    # control-style call under Go's process-wide context; SIGTERM during its
+    # gated reply reports the INFO `cancelled` line with op=agent.
+    ("agent-cancel-status-sigterm", ["agent", "status"]),
+    ("agent-cancel-sync-sigterm", ["agent", "sync"]),
     # `workspace rm` (internal/engine/workspace_rm.go): flag parsing anywhere,
     # name rule and usage refusals, record lookup and uid check, unit state and
     # the systemctl show/reset-failed calls, folder lease and cleanliness
@@ -1851,6 +1856,23 @@ CASE_CONFIG = {
          "folder_head": ["2222222222222222222222222222222222222222"]}]},
     "agent-explain-bad-rev": {"cwd": "repo"},
     "agent-connect-missing": {"env": {"BUILD_SNAPSHOTTER_AGENT": "ROOT/no-agent.sock"}},
+    # SIGTERM during the gated reply of the agent channel requests: Go's
+    # agentClient returns callRequestReply's context error and Main prints the
+    # INFO `cancelled` line with op=agent, exit 1.
+    "agent-cancel-status-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"argv": ["status"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    "agent-cancel-sync-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"argv": ["sync"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
     # `workspace rm` cases: the trimmed systemctl stand-in, a record with
     # attachments, and scripted folder ls/release replies.
     "rm-other-uid": {"setup": rm_setup(
