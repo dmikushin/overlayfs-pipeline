@@ -2978,11 +2978,30 @@ private:
             view_root, folder.id + ".request-" + std::to_string(sysx::get_pid()) + "-" + new_request_id() + ".git");
         struct ViewCleanup {
             std::string path;
-            ~ViewCleanup() {
-                std::error_code ec;
-                std::filesystem::remove_all(path, ec);
+            ViewCleanup() = default;
+            explicit ViewCleanup(std::string p) : path(std::move(p)) {}
+            ViewCleanup(const ViewCleanup &) = delete;
+            ViewCleanup &operator=(const ViewCleanup &) = delete;
+            ViewCleanup(ViewCleanup &&other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+            ViewCleanup &operator=(ViewCleanup &&other) noexcept {
+                if (this != &other) {
+                    remove();
+                    path = std::move(other.path);
+                    other.path.clear();
+                }
+                return *this;
             }
-        } view_cleanup{view};
+            void remove() {
+                if (!path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(path, ec);
+                }
+            }
+            ~ViewCleanup() { remove(); }
+        };
+        static_assert(!std::is_copy_constructible_v<ViewCleanup>);
+        static_assert(!std::is_copy_assignable_v<ViewCleanup>);
+        ViewCleanup view_cleanup{view};
         if (auto built = ws::build_folder_git_view_at(folder, view); !built) {
             return refuse(op + ": build the request's git view: " + agent_io_text(built.error()));
         }
