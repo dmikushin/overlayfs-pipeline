@@ -845,7 +845,42 @@ struct Spawned {
     int pid = -1;
     int report_fd = -1;
     std::string error;
+    Spawned() = default;
+    Spawned(int process, int report, std::string failure)
+        : pid(process), report_fd(report), error(std::move(failure)) {}
+    Spawned(const Spawned &) = delete;
+    Spawned &operator=(const Spawned &) = delete;
+    Spawned(Spawned &&other) noexcept
+        : pid(other.pid), report_fd(other.report_fd), error(std::move(other.error)) {
+        other.pid = -1;
+        other.report_fd = -1;
+    }
+    Spawned &operator=(Spawned &&other) noexcept {
+        if (this != &other) {
+            close_report();
+            pid = other.pid;
+            report_fd = other.report_fd;
+            error = std::move(other.error);
+            other.pid = -1;
+            other.report_fd = -1;
+        }
+        return *this;
+    }
+    ~Spawned() { close_report(); }
+    int release_report_fd() noexcept {
+        const int fd = report_fd;
+        report_fd = -1;
+        return fd;
+    }
+    void close_report() noexcept {
+        if (report_fd >= 0) {
+            ::close(report_fd);
+            report_fd = -1;
+        }
+    }
 };
+static_assert(!std::is_copy_constructible_v<Spawned>);
+static_assert(std::is_move_constructible_v<Spawned>);
 
 // folder_lease.go folderHostProcs: a request child runs in its own PID
 // namespace, so the daemon reads the processes a folder request may name (the
@@ -1662,11 +1697,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // namespace's remaining descendants.
     char report[16]{};
     ssize_t report_size = -1;
-    if (child.report_fd >= 0) {
+    if (const int report_fd = child.release_report_fd(); report_fd >= 0) {
         do {
-            report_size = ::read(child.report_fd, report, sizeof report);
+            report_size = ::read(report_fd, report, sizeof report);
         } while (report_size < 0 && errno == EINTR);
-        ::close(child.report_fd);
+        ::close(report_fd);
     }
     int code = kExitFailure;
     if (report_size > 0) {
@@ -3058,11 +3093,11 @@ private:
         });
         char report[16]{};
         ssize_t report_size = -1;
-        if (child.report_fd >= 0) {
+        if (const int report_fd = child.release_report_fd(); report_fd >= 0) {
             do {
-                report_size = ::read(child.report_fd, report, sizeof report);
+                report_size = ::read(report_fd, report, sizeof report);
             } while (report_size < 0 && errno == EINTR);
-            ::close(child.report_fd);
+            ::close(report_fd);
         }
         int code = kExitFailure;
         if (report_size > 0) {
