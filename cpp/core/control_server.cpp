@@ -215,7 +215,14 @@ struct ReadResult {
     /// The line parsed into request (Go readRequest returns the parsed
     /// request even when its descriptor count refuses it).
     bool parsed = false;
+    ReadResult() = default;
+    ReadResult(const ReadResult &) = delete;
+    ReadResult &operator=(const ReadResult &) = delete;
+    ReadResult(ReadResult &&) = default;
+    ReadResult &operator=(ReadResult &&) = default;
 };
+static_assert(!std::is_copy_constructible_v<ReadResult>);
+static_assert(std::is_move_constructible_v<ReadResult>);
 
 void close_fds(std::vector<int> &fds) {
     for (int fd : fds) {
