@@ -1384,6 +1384,9 @@ struct OverlayTarResult {
     }
     OverlayTarResult &operator=(OverlayTarResult &&other) noexcept {
         if (this != &other) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
             ok = other.ok;
             fd = other.fd;
             length = other.length;
@@ -1396,6 +1399,7 @@ struct OverlayTarResult {
     }
 };
 static_assert(!std::is_copy_constructible_v<OverlayTarResult>);
+static_assert(!std::is_copy_assignable_v<OverlayTarResult>);
 static_assert(std::is_move_constructible_v<OverlayTarResult>);
 
 bool overlay_tar_write(int fd, const std::string &tar_name, std::string_view bytes, ws::Sha256 &digest,
