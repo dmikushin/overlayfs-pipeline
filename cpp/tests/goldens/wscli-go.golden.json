@@ -561,6 +561,23 @@
     "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"workspace: listing the overlays: context canceled\" exit=1\n",
     "stdout": ""
   },
+  "cancel-probe-signal-then-refusal": {
+    "disk": [
+      "bin/",
+      "bin/git",
+      "bin/git.log",
+      "gate.go",
+      "gate.once",
+      "gate.seen",
+      "tmp/"
+    ],
+    "exit": 128,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "fatal: not a git repository\ntime=TIME level=INFO msg=cancelled component=workspace op=up request=ID invocation=ID pid=PID after=\"git rev-parse --verify HEAD^{commit}: exit status 128\" exit=128\n",
+    "stdout": ""
+  },
   "cancel-up-control-sigterm": {
     "disk": [
       "gate.go",

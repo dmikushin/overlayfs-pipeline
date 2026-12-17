@@ -229,6 +229,11 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
             if (errno == EINTR) {
                 continue;
             }
+            if (cancelled != nullptr && cancelled()) {
+                canceled = true;
+                sock.close_now();
+                return {};
+            }
             return "client: the daemon at " + path + " closed the connection without an exit status: " + go_errno_text(errno);
         }
         if (pr == 0) {
@@ -238,6 +243,14 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
         }
         char tmp[4096];
         const ssize_t n = ::read(sock.fd, tmp, sizeof tmp);
+        // Go checks ctx.Err() right after ReadBytes returns, before testing the
+        // read error (daemon.go:1600-1603): a reply that arrived while the stop
+        // signal was being delivered is discarded as cancelled, not parsed.
+        if (cancelled != nullptr && cancelled()) {
+            canceled = true;
+            sock.close_now();
+            return {};
+        }
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -252,6 +265,11 @@ std::string read_reply(Socket &sock, const std::string &path, std::chrono::milli
         if (buf.size() > (1u << 20)) {
             return "client: the daemon at " + path + " sent a reply longer than 1048576 bytes without a newline";
         }
+    }
+    if (cancelled != nullptr && cancelled()) {
+        canceled = true;
+        sock.close_now();
+        return {};
     }
     Reply reply;
     std::string error;

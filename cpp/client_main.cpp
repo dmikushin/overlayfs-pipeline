@@ -123,8 +123,26 @@ void install_client_cancel_handler() {
     (void)::sigaction(SIGTERM, &action, nullptr);
 }
 
+// Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
+// (main.go:132): the same slog line as report_workspace_error, level INFO,
+// with the after attribute before the exit code. OP is the command word
+// setupLogging last named (workspace_command.go:61-89): folder, up, sweep,
+// logs (service-logs), status, explain, config, list, head, agent, or
+// workspace for the routes that do not re-run it (git, overlay, ps, down,
+// rm, logs, run-container, up -name).
+void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op = "workspace");
+
+// Go's Main rule (main.go:126-134): a failure reaching the top level while the
+// process-wide signal context is cancelled (ctx.Err() != nil) is reported as
+// the level=INFO `cancelled` line with after=<error>; otherwise as the
+// level=ERROR line. Daemon reply statuses (exitStatus) never come here: main
+// returns their exit code directly.
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
     workspace_error_exit = exit_code;
+    if (command_cancel_requested()) {
+        report_workspace_cancelled(message, exit_code, op);
+        return;
+    }
     const std::string invocation = ws::control::new_request_id();
     std::fputs(ws::slog_text_line(message, {{"component", "workspace"}, {"op", std::string(op)},
         {"request", invocation}, {"invocation", invocation}, {"pid", std::to_string(::getpid())},
@@ -308,15 +326,6 @@ void write_stderr_text(std::string_view text) {
     }
 }
 
-// Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
-// (main.go:132): the same slog line as report_workspace_error, level INFO,
-// with the after attribute before the exit code. OP is the command word
-// setupLogging last named (workspace_command.go:61-89): folder, up, sweep,
-// logs (service-logs), status, explain, config, list, head, agent, or
-// workspace for the routes that do not re-run it (git, overlay, ps, down,
-// rm, logs, run-container, up -name).
-void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op = "workspace");
-
 // Go's workspace_git.go / project.go:clientUp errors. exit_code mirrors Go's
 // exitCode: a usageError is 2, an *exec.ExitError keeps its positive status,
 // and every other failure is 1.
@@ -326,12 +335,6 @@ struct Failure {
 };
 
 int report_failure(const Failure &failure) {
-    // Go's Main prints `cancelled` instead of `error` whenever ctx.Err() is
-    // non-nil and the failure is not a daemon reply status (main.go:128-134).
-    if (control_call_cancelled()) {
-        report_workspace_cancelled(failure.message, failure.exit_code);
-        return failure.exit_code;
-    }
     report_workspace_error(failure.message, failure.exit_code);
     return failure.exit_code;
 }
@@ -2522,11 +2525,7 @@ int workspace_agent_command(const std::vector<std::string> &args) {
     const ws::agent::Outcome outcome =
         ws::agent::run(ws::control::Program::Workspace, flags.args(), &control_call_cancelled);
     if (!outcome.error.empty()) {
-        if (control_call_cancelled()) {
-            report_workspace_cancelled(outcome.error, outcome.exit_code, "agent");
-        } else {
-            report_workspace_error(outcome.error, outcome.exit_code, "agent");
-        }
+        report_workspace_error(outcome.error, outcome.exit_code, "agent");
     }
     return outcome.exit_code;
 }
@@ -2545,7 +2544,6 @@ int workspace_agent_command(const std::vector<std::string> &args) {
 
 struct BridgeResult {
     bool error = false;
-    bool cancelled = false;
     std::string message;
     int exit = 0;
 };
@@ -2566,11 +2564,7 @@ BridgeResult bridge_error(std::string message) {
 // for the whole program by client_cancel_handler (main.go:113).
 
 BridgeResult bridge_cancelled() {
-    BridgeResult result;
-    result.error = true;
-    result.cancelled = true;
-    result.message = "context canceled";
-    return result;
+    return bridge_error("context canceled");
 }
 
 BridgeResult bridge_exit(int code) {
@@ -3429,11 +3423,7 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
     const std::string bwrap_bin = workspace_bwrap_bin(flags.StringValue("bwrap"));
     const BridgeResult result = workspace_bridge(positional[0], up_pid, bwrap_bin);
     if (result.error) {
-        if (result.cancelled || command_cancel_requested()) {
-            report_workspace_cancelled(result.message, 1);
-        } else {
-            report_workspace_error(result.message, 1);
-        }
+        report_workspace_error(result.message, 1);
         return 1;
     }
     return result.exit;
@@ -4498,12 +4488,7 @@ int workspace_up_name_command(const std::vector<std::string> &args) {
     // error as the level=INFO "cancelled" line (main.go:128-132).
     const std::optional<Failure> failure = workspace_up(file, name, flags.StringValue("bwrap"));
     if (failure) {
-        if (command_cancel_requested()) {
-            report_workspace_cancelled(failure->message, failure->exit_code);
-            return failure->exit_code;
-        }
-        report_workspace_error(failure->message, failure->exit_code);
-        return failure->exit_code;
+        return report_failure(*failure);
     }
     return 0;
 }
@@ -4684,6 +4669,17 @@ int main(int argc, char **argv) {
     // Go's Main installs one signal.NotifyContext(SIGINT, SIGTERM) for the
     // whole program before dispatch (main.go:113-120): every route shares it.
     install_client_cancel_handler();
+    // A refusal printed before any command ran: Go's Main reports it as the
+    // level=INFO `cancelled` line when the process-wide context is cancelled
+    // (main.go:128-132), otherwise this client keeps its plain message.
+    const auto refuse = [](const std::string &message, int code, std::string_view op) {
+        if (command_cancel_requested()) {
+            report_workspace_cancelled(message, code, op);
+        } else {
+            std::fprintf(stderr, "%s\n", message.c_str());
+        }
+        return code;
+    };
     ws::control::Call request;
     bool explicit_workspace_program = false;
     for (int i = 1; i < argc; ++i) {
@@ -4706,8 +4702,7 @@ int main(int argc, char **argv) {
             } else if (name == "workspaced") {
                 request.program = ws::control::Program::Workspaced;
             } else {
-                std::fprintf(stderr, "workspace: --program is workspace or workspaced, not %s\n", name.c_str());
-                return 2;
+                return refuse("workspace: --program is workspace or workspaced, not " + name, 2, "workspace");
             }
         } else if (arg == "--framing") {
             const std::string name = need(i, argc, argv, "--framing");
@@ -4722,8 +4717,7 @@ int main(int argc, char **argv) {
             } else if (name == "busy") {
                 request.framing = ws::control::Framing::Busy;
             } else {
-                std::fprintf(stderr, "workspace: unknown framing %s\n", name.c_str());
-                return 2;
+                return refuse("workspace: unknown framing " + name, 2, "workspace");
             }
         } else if (arg == "--stdin-file") {
             request.stdin_fd = open_file(need(i, argc, argv, "--stdin-file"));
@@ -4734,8 +4728,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--extra-file") {
             request.extra_fds.push_back(open_file(need(i, argc, argv, "--extra-file")));
         } else {
-            std::fprintf(stderr, "workspace: unknown argument %s (request argv follows --)\n", arg.c_str());
-            return 2;
+            return refuse("workspace: unknown argument " + arg + " (request argv follows --)", 2, "workspace");
         }
     }
     if (!explicit_workspace_program) {
@@ -4769,11 +4762,10 @@ int main(int argc, char **argv) {
     const std::string cancel_op = request.argv.empty() ? std::string("workspace") : request.argv.front();
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
-        std::fprintf(stderr, "%s\n", out.error.c_str());
-        return 2;
+        return refuse(out.error, 2, cancel_op);
     }
     if (!out.replied) {
-        if (control_call_cancelled()) {
+        if (command_cancel_requested()) {
             report_workspace_cancelled(out.error.empty() ? "context canceled" : out.error, 1, cancel_op);
             return 1;
         }

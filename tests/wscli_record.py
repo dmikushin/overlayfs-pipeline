@@ -598,6 +598,10 @@ CASES = [
     # INFO `cancelled` line. These hold the reply until the signal has landed.
     ("cancel-folder-lease-sigterm", ["folder", "lease", "folder-123"]),
     ("cancel-up-control-sigterm", ["up", "-f", "project.yml"]),
+    # Review F1: SIGTERM during the local `git rev-parse` of `up -source`, then
+    # git exits 128. Go leaves the work unchecked but Main still reports the
+    # error as the INFO `cancelled` line with after=<the git failure>, exit 128.
+    ("cancel-probe-signal-then-refusal", ["up", "-source", "gitrepo", "-f", "project.yml"]),
     # WSSIGNAL step 2 (tests/WSSIGNAL-PLAN.md): the git and overlay client
     # routes relay through the same process-wide context; a stop signal during
     # their control calls reports the Go `cancelled` line with op=workspace.
@@ -759,6 +763,36 @@ def gated_local_setup(verb, records=(), log=None, log_name="c1"):
             with open(os.path.join(runtime, log_name + ".log"), "wb") as stream:
                 stream.write(log)
     return setup
+
+
+def setup_blocking_failing_git(case_root, root, repo):
+    """A `git` stand-in that blocks on the first invocation (the stop signal
+    lands there) and then FAILS, so the client refuses after a cancelled ctx."""
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    log = os.path.join(bin_dir, "git.log")
+    seen = os.path.join(case_root, "gate.seen")
+    go = os.path.join(case_root, "gate.go")
+    once = os.path.join(case_root, "gate.once")
+    script = f"""#!/bin/sh
+{{ for a in "$@"; do printf '<%s>' "$a"; done; printf '\\n'; }} >> {shlex.quote(log)}
+if [ ! -f {shlex.quote(once)} ]; then
+  : > {shlex.quote(once)}
+  : > {shlex.quote(seen)}
+  tries=0
+  while [ ! -f {shlex.quote(go)} ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 2000 ]; then break; fi
+    sleep 0.01
+  done
+fi
+echo "fatal: not a git repository" >&2
+exit 128
+"""
+    path = os.path.join(bin_dir, "git")
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(path, 0o755)
 
 
 # The fake bwrap of `workspace run-container` cases: it writes each argument,
@@ -2843,6 +2877,15 @@ CASE_CONFIG = {
         "setup": gated_local_setup("show",
                                    records=[("c1", None, "overlayfs-workspace-c1.service", [])],
                                    log=b"log-before-unit\n"),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+    },
+    # SIGTERM while the local `git rev-parse` of `up -source` blocks, then git
+    # exits 128: Go's Main still reports the client-side refusal as the INFO
+    # `cancelled` line with after=<the git failure> and the same exit 128.
+    "cancel-probe-signal-then-refusal": {
+        "setup": setup_blocking_failing_git,
+        "env": {"PATH": "ROOT/bin" + os.pathsep + os.environ["PATH"]},
         "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
                    "then_touch": "@CASE@/gate.go"},
     },

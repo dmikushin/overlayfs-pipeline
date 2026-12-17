@@ -82,6 +82,12 @@ struct Case {
     bool domain = false;
 };
 
+std::atomic<int> cancel_predicate_calls{0};
+
+bool cancel_after_first_call() {
+    return cancel_predicate_calls.fetch_add(1) != 0;
+}
+
 std::vector<Case> corpus_cases() {
     const std::string id = "000000000000";
     return {
@@ -672,6 +678,55 @@ TEST(ControlClient, DeadlineClosesUnreadReply) {
     EXPECT_NE(out.error.find("deadline"), std::string::npos) << out.error;
     EXPECT_LT(elapsed.count(), 1000);
     EXPECT_GE(elapsed.count(), 150);
+}
+
+TEST(ControlClient, CancelledAfterCompleteReplyDiscardsIt) {
+    // Go's callRequestReply checks ctx.Err() right after ReadBytes returns
+    // (daemon.go:1600-1603), so a complete reply already in hand is discarded
+    // as "context canceled" when the stop signal lands with it.
+    ws::test::TempDir dir;
+    ASSERT_FALSE(dir.path().empty());
+    const std::string sock = dir.path() + "/peer.sock";
+    const int listen_fd = listen_temp(sock);
+    ASSERT_GE(listen_fd, 0);
+    std::thread peer([&] {
+        const int fd = ::accept(listen_fd, nullptr, nullptr);
+        if (fd < 0) {
+            return;
+        }
+        char buf[512];
+        while (true) {
+            const ssize_t n = ::read(fd, buf, sizeof buf);
+            if (n <= 0) {
+                break;
+            }
+            if (std::memchr(buf, '\n', static_cast<std::size_t>(n)) != nullptr) {
+                break;
+            }
+        }
+        const char reply[] = "{\"exit\":0}\n";
+        const ssize_t w = ::send(fd, reply, sizeof reply - 1, MSG_NOSIGNAL);
+        (void)w;
+        ::close(fd);
+    });
+    EnvGuard guard(std::string(ws::control::kControlEnv), sock);
+    cancel_predicate_calls.store(0);
+    Call request;
+    request.argv = {"status"};
+    request.deadline = std::chrono::milliseconds(2000);
+    request.refusal_fd = -1;
+    request.cancelled = cancel_after_first_call;
+    request.stdin_fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    request.stdout_fd = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+    request.stderr_fd = request.stdout_fd;
+    const Outcome out = ws::control::call(request);
+    ::close(request.stdin_fd);
+    ::close(request.stdout_fd);
+    peer.join();
+    ::close(listen_fd);
+    EXPECT_FALSE(out.replied);
+    EXPECT_FALSE(out.usage);
+    EXPECT_EQ(out.error, "context canceled");
 }
 
 TEST(ControlClient, Relays75And128PlusSignal) {
