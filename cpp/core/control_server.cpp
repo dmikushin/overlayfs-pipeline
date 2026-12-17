@@ -1853,7 +1853,24 @@ std::vector<std::string> folder_head_of(const FolderRecord &record) {
 struct AgentListenResult {
     int fd = -1;
     std::string error;
+    AgentListenResult() = default;
+    AgentListenResult(int raw, std::string why) : fd(raw), error(std::move(why)) {}
+    AgentListenResult(const AgentListenResult &) = delete;
+    AgentListenResult &operator=(const AgentListenResult &) = delete;
+    AgentListenResult(AgentListenResult &&other) noexcept : fd(other.fd), error(std::move(other.error)) {
+        other.fd = -1;
+    }
+    AgentListenResult &operator=(AgentListenResult &&other) noexcept {
+        if (this != &other) {
+            fd = other.fd;
+            error = std::move(other.error);
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<AgentListenResult>);
+static_assert(std::is_move_constructible_v<AgentListenResult>);
 
 AgentListenResult listen_agent_socket(const FolderRecord &record, const std::string &path) {
     struct stat parent {};
