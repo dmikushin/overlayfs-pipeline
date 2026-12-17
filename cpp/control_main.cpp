@@ -586,8 +586,8 @@ std::string readlink_path(const std::string &path) {
     }
 }
 
-constexpr int64_t kHandoverReadyTimeoutSeconds = 120;
-constexpr int64_t kHandoverOutcomeTimeoutSeconds = kHandoverReadyTimeoutSeconds + 30;
+constexpr int64_t kHandoverOutcomeTimeoutSeconds =
+    static_cast<int64_t>(ws::handover::kReadyTimeoutSeconds) + 30;
 
 // handOver (handover.go:333-376): the empty string is success, otherwise the
 // error text handoverCommand prints as `handover CONTROL: ERR`.
