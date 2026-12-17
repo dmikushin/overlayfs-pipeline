@@ -1397,7 +1397,39 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         std::thread *watcher;
         std::thread *killer;
         int fd;
-        ~IoJoin() {
+        IoJoin(int *h, std::atomic<bool> *r, std::thread *w, std::thread *k, int c)
+            : hangup(h), replied(r), watcher(w), killer(k), fd(c) {}
+        IoJoin(const IoJoin &) = delete;
+        IoJoin &operator=(const IoJoin &) = delete;
+        IoJoin(IoJoin &&other) noexcept
+            : hangup(other.hangup), replied(other.replied), watcher(other.watcher), killer(other.killer), fd(other.fd) {
+            other.hangup = nullptr;
+            other.replied = nullptr;
+            other.watcher = nullptr;
+            other.killer = nullptr;
+            other.fd = -1;
+        }
+        IoJoin &operator=(IoJoin &&other) noexcept {
+            if (this != &other) {
+                release();
+                hangup = other.hangup;
+                replied = other.replied;
+                watcher = other.watcher;
+                killer = other.killer;
+                fd = other.fd;
+                other.hangup = nullptr;
+                other.replied = nullptr;
+                other.watcher = nullptr;
+                other.killer = nullptr;
+                other.fd = -1;
+            }
+            return *this;
+        }
+        ~IoJoin() { release(); }
+        void release() {
+            if (hangup == nullptr) {
+                return;
+            }
             const char done = 'd';
             const ssize_t woke = ::write(hangup[1], &done, 1);
             (void)woke;
@@ -1411,8 +1443,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
             ::close(hangup[0]);
             ::close(hangup[1]);
+            hangup = nullptr;
+            replied = nullptr;
+            watcher = nullptr;
+            killer = nullptr;
+            fd = -1;
         }
-    } io_join{hangup, &replied, &watcher, &killer, fd};
+    };
+    static_assert(!std::is_copy_constructible_v<IoJoin>);
+    static_assert(std::is_move_constructible_v<IoJoin>);
+    IoJoin io_join{hangup, &replied, &watcher, &killer, fd};
     // Go's daemon serves from the document it loaded at its start
     // (daemon.go's cfg); the request child reloads the path itself.
     const commands::EngineConfig *loaded_config = serving;
