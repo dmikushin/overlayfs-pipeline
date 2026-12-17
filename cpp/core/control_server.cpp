@@ -2643,11 +2643,30 @@ private:
         const std::string tmp_obj = join_path(repo, "incoming-" + request);
         struct Cleanup {
             std::string path;
-            ~Cleanup() {
-                std::error_code ec;
-                std::filesystem::remove_all(path, ec);
+            Cleanup() = default;
+            explicit Cleanup(std::string p) : path(std::move(p)) {}
+            Cleanup(const Cleanup &) = delete;
+            Cleanup &operator=(const Cleanup &) = delete;
+            Cleanup(Cleanup &&other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+            Cleanup &operator=(Cleanup &&other) noexcept {
+                if (this != &other) {
+                    remove();
+                    path = std::move(other.path);
+                    other.path.clear();
+                }
+                return *this;
             }
-        } cleanup{tmp_obj};
+            void remove() {
+                if (!path.empty()) {
+                    std::error_code ec;
+                    std::filesystem::remove_all(path, ec);
+                }
+            }
+            ~Cleanup() { remove(); }
+        };
+        static_assert(!std::is_copy_constructible_v<Cleanup>);
+        static_assert(!std::is_copy_assignable_v<Cleanup>);
+        Cleanup cleanup{tmp_obj};
         const std::string pack_dir = join_path(tmp_obj, "pack");
         {
             std::error_code ec;
