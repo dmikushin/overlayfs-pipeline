@@ -1350,7 +1350,30 @@ struct OverlayTarResult {
     std::int64_t length = 0;
     std::string sha256;
     Failure failure;
+    OverlayTarResult() = default;
+    OverlayTarResult(const OverlayTarResult &) = delete;
+    OverlayTarResult &operator=(const OverlayTarResult &) = delete;
+    OverlayTarResult(OverlayTarResult &&other) noexcept
+        : ok(other.ok), fd(other.fd), length(other.length), sha256(std::move(other.sha256)),
+          failure(std::move(other.failure)) {
+        other.ok = false;
+        other.fd = -1;
+    }
+    OverlayTarResult &operator=(OverlayTarResult &&other) noexcept {
+        if (this != &other) {
+            ok = other.ok;
+            fd = other.fd;
+            length = other.length;
+            sha256 = std::move(other.sha256);
+            failure = std::move(other.failure);
+            other.ok = false;
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<OverlayTarResult>);
+static_assert(std::is_move_constructible_v<OverlayTarResult>);
 
 bool overlay_tar_write(int fd, const std::string &tar_name, std::string_view bytes, ws::Sha256 &digest,
                        Failure &failure) {
