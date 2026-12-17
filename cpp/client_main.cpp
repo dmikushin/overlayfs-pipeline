@@ -57,23 +57,6 @@ extern char **environ;
 
 namespace {
 
-std::string need(int &i, int argc, char **argv, const char *flag) {
-    if (i + 1 >= argc) {
-        std::fprintf(stderr, "workspace: %s needs a value\n", flag);
-        std::exit(2);
-    }
-    return argv[++i];
-}
-
-int open_file(const std::string &path) {
-    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
-        std::fprintf(stderr, "workspace: open %s: %s\n", path.c_str(), std::strerror(errno));
-        std::exit(1);
-    }
-    return fd;
-}
-
 bool request_id(const std::string &arg) {
     if (arg.size() != 12) {
         return false;
@@ -151,6 +134,35 @@ void report_workspace_error(std::string message, int exit_code, std::string_view
 
 void report_cache_error(const ws::IoError &error, int exit_code = 1) {
     report_workspace_error(error.text.empty() ? error.to_string() : error.text, exit_code);
+}
+
+// A refusal printed before any command ran (the request flags main() parses
+// itself): Go's Main reports it as the level=INFO `cancelled` line when the
+// process-wide context is cancelled (main.go:128-132), otherwise this client
+// keeps its plain message.
+int refuse_plain(const std::string &message, int code, std::string_view op = "workspace") {
+    if (command_cancel_requested()) {
+        report_workspace_cancelled(message, code, op);
+    } else {
+        std::fprintf(stderr, "%s\n", message.c_str());
+    }
+    return code;
+}
+
+std::string need(int &i, int argc, char **argv, const char *flag) {
+    if (i + 1 >= argc) {
+        std::exit(refuse_plain("workspace: " + std::string(flag) + " needs a value", 2));
+    }
+    return argv[++i];
+}
+
+int open_file(const std::string &path) {
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        std::exit(refuse_plain("workspace: open " + path + ": " + std::strerror(err), 1));
+    }
+    return fd;
 }
 
 constexpr std::string_view kWorkspaceUsage =
@@ -4669,17 +4681,6 @@ int main(int argc, char **argv) {
     // Go's Main installs one signal.NotifyContext(SIGINT, SIGTERM) for the
     // whole program before dispatch (main.go:113-120): every route shares it.
     install_client_cancel_handler();
-    // A refusal printed before any command ran: Go's Main reports it as the
-    // level=INFO `cancelled` line when the process-wide context is cancelled
-    // (main.go:128-132), otherwise this client keeps its plain message.
-    const auto refuse = [](const std::string &message, int code, std::string_view op) {
-        if (command_cancel_requested()) {
-            report_workspace_cancelled(message, code, op);
-        } else {
-            std::fprintf(stderr, "%s\n", message.c_str());
-        }
-        return code;
-    };
     ws::control::Call request;
     bool explicit_workspace_program = false;
     for (int i = 1; i < argc; ++i) {
@@ -4702,7 +4703,7 @@ int main(int argc, char **argv) {
             } else if (name == "workspaced") {
                 request.program = ws::control::Program::Workspaced;
             } else {
-                return refuse("workspace: --program is workspace or workspaced, not " + name, 2, "workspace");
+                return refuse_plain("workspace: --program is workspace or workspaced, not " + name, 2, "workspace");
             }
         } else if (arg == "--framing") {
             const std::string name = need(i, argc, argv, "--framing");
@@ -4717,7 +4718,7 @@ int main(int argc, char **argv) {
             } else if (name == "busy") {
                 request.framing = ws::control::Framing::Busy;
             } else {
-                return refuse("workspace: unknown framing " + name, 2, "workspace");
+                return refuse_plain("workspace: unknown framing " + name, 2, "workspace");
             }
         } else if (arg == "--stdin-file") {
             request.stdin_fd = open_file(need(i, argc, argv, "--stdin-file"));
@@ -4728,7 +4729,7 @@ int main(int argc, char **argv) {
         } else if (arg == "--extra-file") {
             request.extra_fds.push_back(open_file(need(i, argc, argv, "--extra-file")));
         } else {
-            return refuse("workspace: unknown argument " + arg + " (request argv follows --)", 2, "workspace");
+            return refuse_plain("workspace: unknown argument " + arg + " (request argv follows --)", 2, "workspace");
         }
     }
     if (!explicit_workspace_program) {
@@ -4762,15 +4763,13 @@ int main(int argc, char **argv) {
     const std::string cancel_op = request.argv.empty() ? std::string("workspace") : request.argv.front();
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
-        return refuse(out.error, 2, cancel_op);
+        return refuse_plain(out.error, 2, cancel_op);
     }
     if (!out.replied) {
         if (command_cancel_requested()) {
-            report_workspace_cancelled(out.error.empty() ? "context canceled" : out.error, 1, cancel_op);
-            return 1;
+            return refuse_plain(out.error.empty() ? "context canceled" : out.error, 1, cancel_op);
         }
-        std::fprintf(stderr, "%s\n", out.error.c_str());
-        return 1;
+        return refuse_plain(out.error, 1, cancel_op);
     }
     return out.exit_code;
 }
