@@ -93,23 +93,6 @@ void write_fd(int fd, std::string_view bytes) {
     }
 }
 
-/// The text Go writes for a duration in a message: time.Duration prints a
-/// whole number of seconds as "20s" and a fraction with its unit
-/// ("1.5s", "1500ms"), which the ports' go_seconds does not.
-std::string go_duration(std::chrono::milliseconds ms) {
-    if (ms.count() == 0) {
-        return "0s";
-    }
-    if (ms.count() % 1000 == 0) {
-        return std::to_string(ms.count() / 1000) + "s";
-    }
-    std::string out = std::to_string(ms.count()) + "ms";
-    while (out.size() > 2 && out[out.size() - 3] == '0') {
-        out.erase(out.size() - 2, 1);
-    }
-    return out;
-}
-
 /// readIdle (modules.go:285-329): copies FD into OUT until EOF; poll waits at
 /// most IDLE for each read; more than LIMIT bytes is TooLarge and no byte for
 /// IDLE is Idle. The descriptor is left exactly as it is — its blocking mode
@@ -581,7 +564,8 @@ std::optional<std::pair<Kind, std::string>> command_up(const UpDownFlags &set, c
         return std::make_pair(Kind::Usage,
                               "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes");
     case ReadIdle::Idle:
-        return std::make_pair(Kind::Refusal, "up: the client sent no project file bytes for " + go_duration(idle) +
+        return std::make_pair(Kind::Refusal, "up: the client sent no project file bytes for " +
+                                                 ws::go_duration_text(static_cast<int64_t>(idle.count()) * 1000000LL) +
                                                  " (request_timeout_seconds); cut off");
     case ReadIdle::Io:
         return std::make_pair(Kind::Other,
@@ -649,7 +633,8 @@ std::expected<void, SpoolFailure> spool_bounded(int fd, std::string_view what, s
     case ReadIdle::Idle:
         return std::unexpected(SpoolFailure{SpoolFailureKind::Refusal,
                                             "receive " + std::string(what) + ": the client sent nothing for " +
-                                                go_duration(idle) + " (request_timeout_seconds); cut off"});
+                                                ws::go_duration_text(static_cast<int64_t>(idle.count()) * 1000000LL) +
+                                                " (request_timeout_seconds); cut off"});
     case ReadIdle::Io:
         return std::unexpected(SpoolFailure{SpoolFailureKind::Other,
                                             "receive " + std::string(what) + ": " +
@@ -670,8 +655,9 @@ UpPrecheck precheck_up(const commands::EngineConfig &cfg, const std::vector<std:
         return {kExitUsage, "up: project file larger than " + std::to_string(control::kMaxRequest) + " bytes", {}};
     }
     if (read.kind == ReadIdle::Idle) {
-        return {kExitTempfail, "up: the client sent no project file bytes for " + go_duration(idle) +
-                                  " (request_timeout_seconds); cut off", {}};
+        return {kExitTempfail, "up: the client sent no project file bytes for " +
+                                   ws::go_duration_text(static_cast<int64_t>(idle.count()) * 1000000LL) +
+                                   " (request_timeout_seconds); cut off", {}};
     }
     if (read.kind == ReadIdle::Io) {
         return {kExitFailure, "up: read the project file: " + IoError{read.errno_value}.to_string(), {}};

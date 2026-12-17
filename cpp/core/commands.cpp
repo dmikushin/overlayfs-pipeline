@@ -3752,16 +3752,7 @@ double folder_lease_idle_of(const EngineConfig &cfg, const FolderRecord &record)
 
 std::string folder_duration_string(int64_t seconds) {
     if (seconds < 0) seconds = 0;
-    const int64_t hours = seconds / 3600;
-    const int64_t minutes = (seconds % 3600) / 60;
-    const int64_t secs = seconds % 60;
-    if (hours > 0) {
-        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(secs) + "s";
-    }
-    if (minutes > 0) {
-        return std::to_string(minutes) + "m" + std::to_string(secs) + "s";
-    }
-    return std::to_string(secs) + "s";
+    return ws::go_duration_text(seconds * 1000000000LL);
 }
 
 std::string folder_seconds_text(double seconds) {
@@ -4530,7 +4521,6 @@ std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &stor
 bool maintenance_interval_elapsed(const EngineConfig &cfg);
 bool wait_maintenance(const EngineConfig &cfg, std::chrono::system_clock::time_point asked,
                       std::chrono::milliseconds bound);
-std::string go_duration(std::chrono::milliseconds duration);
 int archive_restore_error(const IoError &error);
 
 std::string run_isolation_json_impl(const EngineConfig &cfg) {
@@ -4815,11 +4805,12 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
                 if (wait_maintenance(cfg, asked, std::chrono::duration_cast<std::chrono::milliseconds>(bound))) {
                     const auto elapsed = std::chrono::system_clock::now() - asked;
                     waited = "background sweep finished after " +
-                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 elapsed + std::chrono::microseconds(500)));
+                             ws::go_duration_text(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 elapsed + std::chrono::microseconds(500)).count() * 1000000LL);
                 } else {
                     waited = "background sweep not finished within " +
-                             go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(bound)) +
+                             ws::go_duration_text(
+                                 std::chrono::duration_cast<std::chrono::milliseconds>(bound).count() * 1000000LL) +
                              " (admission does not wait longer)";
                 }
                 log_info("admission waited for the background sweep", {{"result", waited}});
@@ -5070,25 +5061,6 @@ bool snapshot_name_ok(const std::string &name) {
     return std::regex_match(name, snapshot_name) && !std::regex_search(name, managed_name);
 }
 
-std::string go_duration(std::chrono::milliseconds duration) {
-    const int64_t milliseconds = duration.count();
-    if (milliseconds == 0) return "0s";
-    const int64_t seconds = milliseconds / 1000;
-    const int64_t hours = seconds / 3600;
-    const int64_t minutes = (seconds % 3600) / 60;
-    const int64_t whole_seconds = seconds % 60;
-    std::string suffix;
-    if (milliseconds % 1000 == 0) suffix = std::to_string(whole_seconds) + "s";
-    else {
-        std::string fraction = std::to_string(milliseconds % 1000 + 1000).substr(1);
-        while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
-        suffix = std::to_string(whole_seconds) + "." + fraction + "s";
-    }
-    if (hours != 0) return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + suffix;
-    if (minutes != 0) return std::to_string(minutes) + "m" + suffix;
-    return suffix;
-}
-
 bool maintenance_interval_elapsed(const EngineConfig &cfg) {
     struct stat stamp {};
     const std::string path = join_path(cfg.state, "maintenance.stamp");
@@ -5128,8 +5100,8 @@ std::string admission_space_account(const EngineConfig &cfg, SnapshotStore &stor
         const auto modified = std::chrono::system_clock::from_time_t(stamp.st_mtim.tv_sec) +
                               std::chrono::nanoseconds(stamp.st_mtim.tv_nsec);
         const auto elapsed = std::chrono::system_clock::now() - modified;
-        account += ", last sweep " + go_duration(std::chrono::duration_cast<std::chrono::milliseconds>(
-            elapsed + std::chrono::milliseconds(500))) +
+        account += ", last sweep " + ws::go_duration_text(std::chrono::duration_cast<std::chrono::milliseconds>(
+            elapsed + std::chrono::milliseconds(500)).count() * 1000000LL) +
                    " ago (maintenance_min_interval_seconds=" +
                    std::to_string(cfg.maintenance_min_interval_seconds) + ")";
     }
@@ -8709,28 +8681,6 @@ void start_restore_series(const EngineConfig &cfg, const ProjectConfig &pc, std:
     }
 }
 
-/// Go time.Duration.String for the non-negative durations fsguard reports: an
-/// integral number of seconds prints "Ns", a 100ms step "1.1s", under a
-/// second "400ms".
-std::string gate_duration_text(std::chrono::milliseconds duration) {
-    const long long count = duration.count();
-    if (count == 0) {
-        return "0s";
-    }
-    if (count % 1000 == 0) {
-        return std::to_string(count / 1000) + "s";
-    }
-    if (count < 1000) {
-        return std::to_string(count) + "ms";
-    }
-    const long long whole = count / 1000;
-    const long long tenths = (count % 1000) / 100;
-    if (tenths == 0) {
-        return std::to_string(whole) + "s";
-    }
-    return std::to_string(whole) + "." + std::to_string(tenths) + "s";
-}
-
 template <typename T>
 struct BoundedGateResult {
     T value{};
@@ -8805,8 +8755,8 @@ BoundedGateResult<T> bounded_fs(const std::string &op, std::chrono::milliseconds
         const long long rounded = ((elapsed + 50) / 100) * 100;
         out.unresponsive = true;
         out.error = "filesystem unresponsive: " + op + " has not returned for " +
-                    gate_duration_text(std::chrono::milliseconds(rounded)) + " (bound " +
-                    gate_duration_text(timeout) + ")";
+                    ws::go_duration_text(rounded * 1000000LL) + " (bound " +
+                    ws::go_duration_text(timeout.count() * 1000000LL) + ")";
         return out;
     }
     out.value = slot->value;

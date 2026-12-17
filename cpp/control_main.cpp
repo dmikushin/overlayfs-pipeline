@@ -568,20 +568,6 @@ int64_t now_nanos() {
     return now.sec * 1000000000LL + now.nsec;
 }
 
-// time.Duration.String for a whole number of seconds (150s -> "2m30s").
-std::string duration_seconds_text(int64_t total) {
-    if (total < 60) {
-        return std::to_string(total) + "s";
-    }
-    const int64_t hours = total / 3600;
-    const int64_t minutes = (total % 3600) / 60;
-    const int64_t seconds = total % 60;
-    if (hours != 0) {
-        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
-    }
-    return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
-}
-
 std::string readlink_path(const std::string &path) {
     std::size_t cap = 256;
     for (;;) {
@@ -677,7 +663,7 @@ std::string hand_over(const std::string &control, const std::vector<int> &pids, 
         ::usleep(50000);
     }
     return "pid " + std::to_string(serving) + " recorded no outcome in " + control + ".handover within " +
-           duration_seconds_text(kHandoverOutcomeTimeoutSeconds);
+           ws::go_duration_text(kHandoverOutcomeTimeoutSeconds * 1000000000LL);
 }
 
 int handover_command(int argc, char **argv) {

@@ -38,6 +38,35 @@ std::string go_path_error(std::string_view operation, std::string_view path, int
     return std::string(operation) + " " + std::string(path) + ": " + go_errno_text(error);
 }
 
+// Go's time.Duration.String (time/time.go): the exact port. The fractional
+// width is fixed by the unit (9 ns digits for s, 6 for ms, 3 for µs), then
+// trailing zeros and the point are dropped; hours stop at the hour.
+std::string go_duration_text(int64_t nanoseconds) {
+    if (nanoseconds == 0) return "0s";
+    const bool neg = nanoseconds < 0;
+    uint64_t n = neg ? uint64_t(-(nanoseconds + 1)) + 1 : uint64_t(nanoseconds);
+    const auto decimal = [](uint64_t value, uint64_t scale, std::string_view suffix) {
+        const uint64_t whole = value / scale, remainder = value % scale;
+        if (remainder == 0) return std::to_string(whole) + std::string(suffix);
+        std::string fractional = std::to_string(remainder + scale).substr(1);
+        while (fractional.back() == '0') fractional.pop_back();
+        return std::to_string(whole) + "." + fractional + std::string(suffix);
+    };
+    std::string out;
+    if (n >= 3600000000000ULL) {
+        out = std::to_string(n / 3600000000000ULL) + "h";
+        n %= 3600000000000ULL;
+        out += std::to_string(n / 60000000000ULL) + "m";
+        out += decimal(n % 60000000000ULL, 1000000000ULL, "s");
+    } else if (n >= 60000000000ULL) {
+        out = std::to_string(n / 60000000000ULL) + "m" + decimal(n % 60000000000ULL, 1000000000ULL, "s");
+    } else if (n >= 1000000000ULL) out = decimal(n, 1000000000ULL, "s");
+    else if (n >= 1000000ULL) out = decimal(n, 1000000ULL, "ms");
+    else if (n >= 1000ULL) out = decimal(n, 1000ULL, "\xc2\xb5s");
+    else out = std::to_string(n) + "ns";
+    return neg ? "-" + out : out;
+}
+
 // Go's os.MkdirAll(dir, 0700). create_dir_all uses 0777, which is not this mode.
 std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
     if (path.empty() || path == ".") {

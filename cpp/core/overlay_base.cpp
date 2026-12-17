@@ -21,6 +21,7 @@
 
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 #include "core/sha256.hpp"
 #include "core/lock.hpp"
 #include "core/project.hpp"
@@ -39,15 +40,6 @@ constexpr std::string_view kStageSuffix = ".upload";
 constexpr int64_t kMaxRequest = 64LL << 10;
 constexpr int kTmpfsMagic = 0x01021994;
 
-std::string join_path(std::string_view dir, std::string_view name) {
-    std::string out(dir);
-    if (out.empty() || out.back() != '/') {
-        out.push_back('/');
-    }
-    out.append(name);
-    return out;
-}
-
 std::string directory_of(std::string_view path) {
     const std::size_t slash = path.rfind('/');
     if (slash == std::string_view::npos) {
@@ -62,35 +54,6 @@ std::string directory_of(std::string_view path) {
 IoError err_text(int errno_value, std::string text) { return IoError{errno_value, std::move(text)}; }
 
 IoError err_errno(int errno_value) { return IoError{errno_value}; }
-
-std::expected<void, IoError> mkdir_all_0700(const std::string &path) {
-    if (path.empty() || path == "." || path == "/") {
-        return {};
-    }
-    for (std::size_t i = 1; i <= path.size(); ++i) {
-        if (i != path.size() && path[i] != '/') {
-            continue;
-        }
-        const std::string prefix = path.substr(0, i);
-        if (prefix.empty() || prefix == "/") {
-            continue;
-        }
-        if (::mkdir(prefix.c_str(), 0700) == 0) {
-            continue;
-        }
-        if (errno != EEXIST) {
-            return std::unexpected(err_errno(errno));
-        }
-        struct stat st {};
-        if (::lstat(prefix.c_str(), &st) != 0) {
-            return std::unexpected(err_errno(errno));
-        }
-        if (!S_ISDIR(st.st_mode)) {
-            return std::unexpected(err_errno(ENOTDIR));
-        }
-    }
-    return {};
-}
 
 bool is_overlay_stage(std::string_view name) {
     return name.starts_with(kStagePrefix) && name.ends_with(kStageSuffix);
@@ -328,13 +291,6 @@ ReadIdleResult read_idle(int fd, std::chrono::milliseconds idle, int64_t limit, 
         }
         out.n += got;
     }
-}
-
-std::string go_seconds(std::chrono::seconds idle) {
-    if (idle.count() <= 0) {
-        return "0s";
-    }
-    return std::to_string(idle.count()) + "s";
 }
 
 bool local_path(std::string_view path) {
@@ -1211,7 +1167,9 @@ std::expected<void, IoError> receive_overlay_tar(const OverlayConfig &cfg, int f
                                                    " bytes it declares"));
     }
     if (got.kind == ReadIdle::Idle) {
-        return std::unexpected(err_text(ETIMEDOUT, "overlay create: the client sent nothing for " + go_seconds(cfg.request_timeout) +
+        return std::unexpected(err_text(ETIMEDOUT, "overlay create: the client sent nothing for " +
+                                                       ws::go_duration_text(
+                                                           static_cast<int64_t>(cfg.request_timeout.count()) * 1000000000LL) +
                                                        " (request_timeout_seconds); cut off"));
     }
     if (got.kind == ReadIdle::Io) {

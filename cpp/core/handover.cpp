@@ -45,13 +45,6 @@ extern char **environ;
 namespace ws::handover {
 namespace {
 
-std::string go_duration(int seconds) {
-    if (seconds >= 60 && seconds % 60 == 0) {
-        return std::to_string(seconds / 60) + "m0s";
-    }
-    return std::to_string(seconds) + "s";
-}
-
 void close_fd(int &fd) {
     if (fd >= 0) {
         ::close(fd);
@@ -863,7 +856,8 @@ std::expected<Successor, StartFailure> start_successor(const StartRequest &reque
         int status = 0;
         ::waitpid(pid, &status, 0);
         return fail("new daemon pid " + std::to_string(pid) + " (" + exe + ") did not accept within " +
-                        go_duration(request.ready_timeout_seconds) + "; killed",
+                        ws::go_duration_text(static_cast<int64_t>(request.ready_timeout_seconds) * 1000000000LL) +
+                        "; killed",
                     pid, exe);
     }
     int status = 0;

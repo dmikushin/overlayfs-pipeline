@@ -16,6 +16,7 @@
 
 #include "core/handover.hpp"
 #include "core/json_go.hpp"
+#include "core/path_util.hpp"
 #include "core/sysx.hpp"
 #include "corpus_config.hpp"
 #include "support.hpp"
@@ -32,9 +33,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1188,6 +1191,31 @@ TEST(Handover, NoProcessOutlivesItsTest) {
     EXPECT_EQ(errno, ESRCH) << std::strerror(errno);
     EXPECT_EQ(ws::test::process_state(unowned), '?') << "a reaped pid still has a /proc state";
     EXPECT_EQ(ws::test::proc_stat_field(unowned, 22), 0) << "a reaped pid still has a start clock";
+}
+
+TEST(Handover, DurationTextMatchesRecordedGo) {
+    // cpp/tests/goldens/go_duration.golden is tests/go_duration_recorder/main.go
+    // run under Go 1.27: time.Duration.String for each nanosecond value. The
+    // handover bounds (handover.go:58, :375) are 120s and 150s.
+    std::ifstream corpus(std::string(WS_CPP_GOLDENS) + "/go_duration.golden");
+    ASSERT_TRUE(corpus) << WS_CPP_GOLDENS;
+    std::map<int64_t, std::string> recorded;
+    std::string row;
+    while (std::getline(corpus, row)) {
+        const std::size_t tab = row.find('\t');
+        ASSERT_NE(tab, std::string::npos) << row;
+        recorded[std::stoll(row.substr(0, tab))] = row.substr(tab + 1);
+    }
+    ASSERT_GE(recorded.size(), 20u);
+    for (const auto &[ns, text] : recorded) {
+        EXPECT_EQ(ws::go_duration_text(ns), text) << "ns=" << ns;
+    }
+    const int64_t ready = static_cast<int64_t>(ws::handover::kReadyTimeoutSeconds) * 1000000000LL;
+    const int64_t outcome = ready + 30 * 1000000000LL;
+    ASSERT_TRUE(recorded.contains(ready)) << ready;
+    ASSERT_TRUE(recorded.contains(outcome)) << outcome;
+    EXPECT_EQ(ws::go_duration_text(ready), recorded.at(ready));
+    EXPECT_EQ(ws::go_duration_text(outcome), recorded.at(outcome));
 }
 
 } // namespace

@@ -62,16 +62,11 @@ std::string go_errno(int err) {
     return text;
 }
 
-std::string go_duration(int milliseconds) {
-    if (milliseconds % 1000 == 0) return std::to_string(milliseconds / 1000) + "s";
-    return std::to_string(milliseconds) + "ms";
-}
-
 std::string elapsed_duration(std::chrono::steady_clock::time_point started) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
     // time.Since(start).Round(100*time.Millisecond): round the measured
     // duration, not the requested deadline.
-    return go_duration(static_cast<int>((elapsed + 50) / 100) * 100);
+    return ws::go_duration_text(static_cast<int64_t>((elapsed + 50) / 100) * 100 * 1000000LL);
 }
 
 std::string self_path() {
@@ -172,7 +167,8 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
             ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: " + op +
                                    ": the helper of an earlier command has not returned for " + elapsed_duration(started) +
-                                   " (bound " + go_duration(bound_ms) + "; one in flight per group)");
+                                   " (bound " + ws::go_duration_text(static_cast<int64_t>(bound_ms) * 1000000LL) +
+                                   "; one in flight per group)");
         }
         ::poll(nullptr, 0, 20);
     }
@@ -263,7 +259,8 @@ std::expected<HelperResult, std::string> run_helper(const std::string &op, const
             close_fd(out[0]); close_fd(err[0]); close_fd(exec[0]); close_fd(child_pidfd); ::close(mark); ::close(abandon);
             return std::unexpected("filesystem unresponsive: " + op +
                                    " has not returned for " + elapsed_duration(started) +
-                                   " (bound " + go_duration(bound_ms) + "); its helper pid " + std::to_string(pid) +
+                                   " (bound " + ws::go_duration_text(static_cast<int64_t>(bound_ms) * 1000000LL) +
+                                   "); its helper pid " + std::to_string(pid) +
                                    " is killed and left to die when its I/O returns");
         }
     }

@@ -1009,9 +1009,7 @@ void AuditSession::count_drop(AuditDrops &drops, int n) {
 }
 
 void audit_drop_warning(const LogConfig &config, int records, int argvs, std::string_view error) {
-    const auto duration_text = config.helper_bound.count() % 1000 == 0
-                                   ? std::to_string(config.helper_bound.count() / 1000) + "s"
-                                   : std::to_string(config.helper_bound.count()) + "ms";
+    const std::string duration_text = ws::go_duration_text(static_cast<int64_t>(config.helper_bound.count()) * 1000000LL);
     const sysx::Realtime ts = sysx::realtime_clock();
     const sysx::LocalTime local = sysx::local_time(ts.sec);
     const int millis = ts.nsec / 1000000;

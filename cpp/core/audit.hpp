@@ -7,7 +7,7 @@
 // The JSON line is Go's slog JSON handler: key order time, level, msg, then the
 // With attributes (component, op, request, invocation, pid), then the record's
 // attributes. A duration is int64 nanoseconds (log/slog/json_handler.go
-// KindDuration), not time.Duration.String — that text is go_duration, and it is
+// KindDuration), not time.Duration.String — that text is go_duration_text, and it is
 // what a lock refusal prints, not what the audit line holds. The golden
 // audit-log.golden pins waited as 1500000000.
 //

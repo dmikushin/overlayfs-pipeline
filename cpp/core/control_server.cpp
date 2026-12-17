@@ -99,21 +99,6 @@ namespace {
 
 std::atomic<int> g_stop_pipe{-1};
 
-// time.Duration.String for the integral-second periods accepted by EngineConfig.
-std::string go_duration(std::chrono::seconds value) {
-    const auto total = value.count();
-    if (total < 60) {
-        return std::to_string(total) + "s";
-    }
-    const auto hours = total / 3600;
-    const auto minutes = (total % 3600) / 60;
-    const auto seconds = total % 60;
-    if (hours != 0) {
-        return std::to_string(hours) + "h" + std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
-    }
-    return std::to_string(minutes) + "m" + std::to_string(seconds) + "s";
-}
-
 // The handler only selects a byte and writes the self-pipe. Logging belongs to
 // serve(), where stdio and the logger's formatting are safe to use.
 void on_stop_signal(int sig) {
@@ -4317,7 +4302,8 @@ int serve(const ServerOptions &options) {
                 }
                 const std::string refusal = std::string(kProgramName) + " daemon: not serving since " + since + ": " + failure +
                                             "; every request is refused until a start attempt succeeds (retried every " +
-                                            go_duration(period) + ")";
+                                            ws::go_duration_text(static_cast<int64_t>(period.count()) * 1000000000LL) +
+                                            ")";
                 start_gate.arm(refusal);
                 std::fputs(ws::slog_text_line(
                     "daemon listening (refusing: start failed; retried every reap interval)",

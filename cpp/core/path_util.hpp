@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -32,6 +33,11 @@ std::string go_errno_text(int error);
 
 /// Go's fs.PathError text: OP PATH: lowercase strerror(ERR).
 std::string go_path_error(std::string_view operation, std::string_view path, int error);
+
+/// Go's time.Duration.String for NANOSECONDS: the exact port every Go-visible
+/// duration text uses ("0s", "1500ms" is "1.5s", 150s is "2m30s",
+/// 3600s is "1h0m0s"; sub-second units ns, µs, ms; a negative keeps '-').
+std::string go_duration_text(int64_t nanoseconds);
 
 /// utf8.DecodeRuneInString: malformed input is U+FFFD, one byte wide.
 std::pair<char32_t, std::size_t> decode_go_rune(std::string_view text, std::size_t at);

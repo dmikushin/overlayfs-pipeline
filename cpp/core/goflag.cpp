@@ -256,32 +256,6 @@ bool parse_duration(std::string_view orig, int64_t &out) {
     return true;
 }
 
-std::string duration_text(int64_t ns) {
-    if (ns == 0) return "0s";
-    const bool neg = ns < 0;
-    uint64_t n = neg ? uint64_t(-(ns + 1)) + 1 : uint64_t(ns);
-    const auto decimal = [](uint64_t value, uint64_t scale, std::string_view suffix) {
-        const uint64_t whole = value / scale, remainder = value % scale;
-        if (remainder == 0) return std::to_string(whole) + std::string(suffix);
-        std::string fractional = std::to_string(remainder + scale).substr(1);
-        while (fractional.back() == '0') fractional.pop_back();
-        return std::to_string(whole) + "." + fractional + std::string(suffix);
-    };
-    std::string out;
-    if (n >= 3600000000000ULL) {
-        out = std::to_string(n / 3600000000000ULL) + "h";
-        n %= 3600000000000ULL;
-        out += std::to_string(n / 60000000000ULL) + "m";
-        out += decimal(n % 60000000000ULL, 1000000000ULL, "s");
-    } else if (n >= 60000000000ULL) {
-        out = std::to_string(n / 60000000000ULL) + "m" + decimal(n % 60000000000ULL, 1000000000ULL, "s");
-    } else if (n >= 1000000000ULL) out = decimal(n, 1000000000ULL, "s");
-    else if (n >= 1000000ULL) out = decimal(n, 1000000ULL, "ms");
-    else if (n >= 1000ULL) out = decimal(n, 1000ULL, "\xc2\xb5s");
-    else out = std::to_string(n) + "ns";
-    return neg ? "-" + out : out;
-}
-
 // flag.go UnquoteUsage: a back-quoted word in the usage string replaces the
 // type name and loses its quotes; otherwise the type name is the Value's
 // type, and empty for a bool flag.
@@ -335,7 +309,7 @@ void FlagSet::String(std::string n, std::string v, std::string u) { add(std::mov
 void FlagSet::Int(std::string n, int v, std::string u) { add(std::move(n), Type::Int, std::to_string(v), std::move(u)); }
 void FlagSet::Int64(std::string n, int64_t v, std::string u) { add(std::move(n), Type::Int64, std::to_string(v), std::move(u)); }
 void FlagSet::Uint(std::string n, uint64_t v, std::string u) { add(std::move(n), Type::Uint, std::to_string(v), std::move(u)); }
-void FlagSet::Duration(std::string n, int64_t v, std::string u) { add(std::move(n), Type::Duration, duration_text(v), std::move(u)); }
+void FlagSet::Duration(std::string n, int64_t v, std::string u) { add(std::move(n), Type::Duration, ws::go_duration_text(v), std::move(u)); }
 void FlagSet::StringList(std::string n, std::string u) { add(std::move(n), Type::StringList, "", std::move(u)); }
 const Flag *FlagSet::find(std::string_view n) const { for (const auto &f : flags_) if (f.name == n) return &f; return nullptr; }
 Flag *FlagSet::find(std::string_view n) { for (auto &f : flags_) if (f.name == n) return &f; return nullptr; }
@@ -389,10 +363,10 @@ bool FlagSet::Parse(const std::vector<std::string> &argv) {
                 // time.ParseDuration returns the zero Duration with its
                 // error, durationValue.Set stores it, and flag.go maps every
                 // ParseDuration error to "parse error".
-                values_[name] = duration_text(duration);
+                values_[name] = ws::go_duration_text(duration);
                 return fail("invalid value " + go_quote(value) + " for flag -" + name + ": parse error", i + 1);
             }
-            values_[name] = duration_text(duration);
+            values_[name] = ws::go_duration_text(duration);
         } else if (flag->type == Type::StringList) {
             list_values_[name].push_back(value);
         } else {

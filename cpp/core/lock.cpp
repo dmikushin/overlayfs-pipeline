@@ -26,55 +26,6 @@ namespace {
 
 int mode_flag(LockMode mode) { return mode == LockMode::Shared ? LOCK_SH : LOCK_EX; }
 
-// time.Duration.String for a whole number of milliseconds (Go 1.22 format,
-// measured: 0 -> "0s", 100 -> "100ms", 1000 -> "1s", 1500 -> "1.5s",
-// 120000 -> "2m0s", 3600000 -> "1h0m0s"). flockWithin prints the timeout with
-// %s, which calls that String.
-std::string go_duration(std::chrono::milliseconds timeout) {
-    const auto count = timeout.count();
-    if (count <= 0) {
-        return "0s";
-    }
-    const unsigned long long ns = static_cast<unsigned long long>(count) * 1000000ULL;
-    if (ns < 1000000000ULL) {
-        return std::to_string(count) + "ms";
-    }
-    unsigned long long frac = ns % 1000000000ULL;
-    std::string fraction;
-    if (frac != 0) {
-        char digits[9];
-        for (int i = 8; i >= 0; --i) {
-            digits[i] = static_cast<char>('0' + (frac % 10));
-            frac /= 10;
-        }
-        int end = 9;
-        while (end > 0 && digits[end - 1] == '0') {
-            --end;
-        }
-        fraction.push_back('.');
-        fraction.append(digits, digits + end);
-    }
-    const unsigned long long sec = ns / 1000000000ULL;
-    const unsigned long long minutes_total = sec / 60;
-    const unsigned long long seconds = sec % 60;
-    if (minutes_total == 0) {
-        return std::to_string(seconds) + fraction + "s";
-    }
-    const unsigned long long hours = minutes_total / 60;
-    const unsigned long long minutes = minutes_total % 60;
-    std::string out;
-    if (hours > 0) {
-        out += std::to_string(hours);
-        out += 'h';
-    }
-    out += std::to_string(minutes);
-    out += 'm';
-    out += std::to_string(seconds);
-    out += fraction;
-    out += 's';
-    return out;
-}
-
 std::string timeout_text(std::string_view what, std::string_view path,
                          std::chrono::milliseconds timeout, int fd, HoldersFn fn) {
     const Holders held = (fn != nullptr ? fn : lock_holders)(fd);
@@ -86,7 +37,7 @@ std::string timeout_text(std::string_view what, std::string_view path,
     text += " (";
     text.append(path);
     text += ") not acquired within ";
-    text += go_duration(timeout);
+    text += ws::go_duration_text(static_cast<int64_t>(timeout.count()) * 1000000LL);
     text += "; held by pids ";
     text += holders;
     return text;
