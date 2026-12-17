@@ -248,6 +248,9 @@ struct Delivery {
     }
     Delivery &operator=(Delivery &&other) noexcept {
         if (this != &other) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
             fd = other.fd;
             tips = std::move(other.tips);
             exit_code = other.exit_code;
@@ -258,6 +261,7 @@ struct Delivery {
     }
 };
 static_assert(!std::is_copy_constructible_v<Delivery>);
+static_assert(!std::is_copy_assignable_v<Delivery>);
 static_assert(std::is_move_constructible_v<Delivery>);
 
 // clientDelivery (folder_agent.go:759): the pack a pack-bearing request carries

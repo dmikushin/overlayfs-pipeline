@@ -8,6 +8,8 @@
 
 #include <cerrno>
 #include <fstream>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "core/archive_transient.hpp"
@@ -48,18 +50,43 @@ class ArchiveCleanup {
 public:
     ArchiveCleanup(const Layout &layout, std::string id, std::string partial)
         : layout_(layout), id_(std::move(id)), partial_(std::move(partial)) {}
-    ~ArchiveCleanup() {
+    ArchiveCleanup(const ArchiveCleanup &) = delete;
+    ArchiveCleanup &operator=(const ArchiveCleanup &) = delete;
+    ArchiveCleanup(ArchiveCleanup &&other)
+        : layout_(std::move(other.layout_)), id_(std::move(other.id_)), partial_(std::move(other.partial_)) {
+        other.id_.clear();
+        other.partial_.clear();
+    }
+    ArchiveCleanup &operator=(ArchiveCleanup &&other) {
+        if (this != &other) {
+            cleanup();
+            layout_ = std::move(other.layout_);
+            id_ = std::move(other.id_);
+            partial_ = std::move(other.partial_);
+            other.id_.clear();
+            other.partial_.clear();
+        }
+        return *this;
+    }
+    ~ArchiveCleanup() { cleanup(); }
+
+private:
+    void cleanup() {
+        if (partial_.empty() || id_.empty()) {
+            return;
+        }
         if (::unlink(partial_.c_str()) != 0 && errno != ENOENT) {
             return;
         }
         (void)remove_archive_journal(layout_, id_);
     }
 
-private:
     Layout layout_;
     std::string id_;
     std::string partial_;
 };
+static_assert(!std::is_copy_constructible_v<ArchiveCleanup>);
+static_assert(!std::is_copy_assignable_v<ArchiveCleanup>);
 
 std::expected<std::string, IoError> digest_file(std::string_view path) {
     std::ifstream file(std::string(path), std::ios::binary);

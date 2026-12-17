@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 
 #include "core/cancel_context.hpp"
 #include "core/control_protocol.hpp"
@@ -1359,12 +1360,34 @@ std::expected<ProjectOutcome, IoError> project_up_parsed(const ProjectConfig &cf
     struct ClaimBack {
         const ProjectConfig *cfg = nullptr;
         std::string name;
-        ~ClaimBack() {
+        ClaimBack() = default;
+        ClaimBack(const ProjectConfig *c, std::string n) : cfg(c), name(std::move(n)) {}
+        ClaimBack(const ClaimBack &) = delete;
+        ClaimBack &operator=(const ClaimBack &) = delete;
+        ClaimBack(ClaimBack &&other) noexcept : cfg(other.cfg), name(std::move(other.name)) {
+            other.cfg = nullptr;
+            other.name.clear();
+        }
+        ClaimBack &operator=(ClaimBack &&other) noexcept {
+            if (this != &other) {
+                release();
+                cfg = other.cfg;
+                name = std::move(other.name);
+                other.cfg = nullptr;
+                other.name.clear();
+            }
+            return *this;
+        }
+        void release() {
             if (cfg != nullptr && !record_exists(cfg->layout, name)) {
                 (void)ovl::sys::stdfs::remove_file(claim_path(cfg->layout, name));
             }
         }
-    } claim_back{&cfg, spec.project};
+        ~ClaimBack() { release(); }
+    };
+    static_assert(!std::is_copy_constructible_v<ClaimBack>);
+    static_assert(!std::is_copy_assignable_v<ClaimBack>);
+    ClaimBack claim_back{&cfg, spec.project};
     {
         auto probe = project_up_lock(cfg.layout, spec.project, "bringing up");
         if (!probe) {

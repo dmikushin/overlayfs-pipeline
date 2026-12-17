@@ -8228,6 +8228,12 @@ struct SpawnedRestore {
     }
     SpawnedRestore &operator=(SpawnedRestore &&other) noexcept {
         if (this != &other) {
+            if (out_fd >= 0) {
+                ::close(out_fd);
+            }
+            if (err_fd >= 0) {
+                ::close(err_fd);
+            }
             pid = other.pid;
             out_fd = other.out_fd;
             err_fd = other.err_fd;
@@ -8240,6 +8246,7 @@ struct SpawnedRestore {
     }
 };
 static_assert(!std::is_copy_constructible_v<SpawnedRestore>);
+static_assert(!std::is_copy_assignable_v<SpawnedRestore>);
 static_assert(std::is_move_constructible_v<SpawnedRestore>);
 
 /// exec.Command's fork/exec for the restore's supervisor: stdout and stderr
