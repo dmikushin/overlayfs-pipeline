@@ -30,6 +30,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <type_traits>
 
 namespace ws {
 namespace {
@@ -345,12 +346,28 @@ bool contains_mode(const std::string &mode, const char *needle) { return mode.fi
 
 struct Mounted {
     std::string path;
-    ~Mounted() {
+    Mounted() = default;
+    explicit Mounted(std::string p) : path(std::move(p)) {}
+    Mounted(const Mounted &) = delete;
+    Mounted &operator=(const Mounted &) = delete;
+    Mounted(Mounted &&other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+    Mounted &operator=(Mounted &&other) noexcept {
+        if (this != &other) {
+            unmount();
+            path = std::move(other.path);
+            other.path.clear();
+        }
+        return *this;
+    }
+    void unmount() {
         if (!path.empty()) {
             (void)unmount_quiet(path);
         }
     }
+    ~Mounted() { unmount(); }
 };
+static_assert(!std::is_copy_constructible_v<Mounted>);
+static_assert(!std::is_copy_assignable_v<Mounted>);
 
 std::expected<std::string, IoError> masked(const Runner &runner, const std::vector<std::string> &lowers) {
     auto mask = overlay_gitfile_mask(upper_of(runner.record), runner.view(), runner.scratch(), runner.record.build_dirs);
