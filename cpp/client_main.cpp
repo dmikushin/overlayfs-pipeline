@@ -307,6 +307,15 @@ void write_stderr_text(std::string_view text) {
     }
 }
 
+// Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
+// (main.go:132): the same slog line as report_workspace_error, level INFO,
+// with the after attribute before the exit code. OP is the command word
+// setupLogging last named (workspace_command.go:61-89): folder, up, sweep,
+// logs (service-logs), status, explain, config, list, head, agent, or
+// workspace for the routes that do not re-run it (git, overlay, ps, down,
+// rm, logs, run-container, up -name).
+void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op = "workspace");
+
 // Go's workspace_git.go / project.go:clientUp errors. exit_code mirrors Go's
 // exitCode: a usageError is 2, an *exec.ExitError keeps its positive status,
 // and every other failure is 1.
@@ -316,6 +325,12 @@ struct Failure {
 };
 
 int report_failure(const Failure &failure) {
+    // Go's Main prints `cancelled` instead of `error` whenever ctx.Err() is
+    // non-nil and the failure is not a daemon reply status (main.go:128-134).
+    if (control_call_cancelled()) {
+        report_workspace_cancelled(failure.message, failure.exit_code);
+        return failure.exit_code;
+    }
     report_workspace_error(failure.message, failure.exit_code);
     return failure.exit_code;
 }
@@ -886,8 +901,8 @@ int workspace_git_rm(const std::string &name) {
     }
     const WorkspaceCallResult down = workspace_call({"down", "-project", name, "-purge"});
     if (down.error) {
-        report_workspace_error("workspace: removing git " + name + ": " + down.error->message, down.error->exit_code);
-        return down.error->exit_code;
+        return report_failure(
+            Failure{"workspace: removing git " + name + ": " + down.error->message, down.error->exit_code});
     }
     if (down.code != 0) {
         report_workspace_error("workspace: removing git " + name + ": `down -project " + name + " -purge` failed (exit " +
@@ -1152,6 +1167,7 @@ int workspace_git_create(const std::string &git_root, const std::vector<std::str
         (void)::unlink(file.c_str());
         return report_failure(*failure);
     }
+    request.cancelled = &control_call_cancelled;
     const ws::control::Outcome outcome = ws::control::call(request);
     close_extra_fds(request);
     (void)::unlink(file.c_str());
@@ -1309,9 +1325,8 @@ int workspace_overlay_rm(const std::string &name) {
     }
     const WorkspaceCallResult down = workspace_call({"down", "-project", name, "-purge"});
     if (down.error) {
-        report_workspace_error("workspace: removing overlay " + name + ": " + down.error->message,
-                               down.error->exit_code);
-        return down.error->exit_code;
+        return report_failure(
+            Failure{"workspace: removing overlay " + name + ": " + down.error->message, down.error->exit_code});
     }
     if (down.code != 0) {
         report_workspace_error("workspace: removing overlay " + name + ": `down -project " + name +
@@ -1581,6 +1596,7 @@ std::optional<Failure> client_overlay_up(const std::string &file, int tar_fd, st
     request.stderr_fd = STDERR_FILENO;
     request.extra_fds.push_back(body);
     request.extra_fds.push_back(tar_fd);
+    request.cancelled = &control_call_cancelled;
     const ws::control::Outcome outcome = ws::control::call(request);
     ::close(body);
     if (outcome.usage) {
@@ -3317,14 +3333,7 @@ BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std
     return finish(workspace_run_sandbox(bwrap_bin, run_file, ready));
 }
 
-// Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
-// (main.go:132): the same slog line as report_workspace_error, level INFO,
-// with the after attribute before the exit code. OP is the command word
-// setupLogging last named (workspace_command.go:61-89): folder, up, sweep,
-// logs (service-logs), status, explain, config, list, head, agent, or
-// workspace for the routes that do not re-run it (git, overlay, ps, down,
-// rm, logs, run-container, up -name).
-void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op = "workspace") {
+void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op) {
     const std::string invocation = ws::control::new_request_id();
     const std::string line = ws::slog_text_line(
         "cancelled",

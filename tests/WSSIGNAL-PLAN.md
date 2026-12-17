@@ -198,28 +198,32 @@ in-flight control call and the command reports Go's `cancelled` line and exit.
      `status*`, `explain*`, `config-*`, `list*`, `head*` goldens prove no
      non-signal change.
 
-### Step 2 (later slice): `git` and `overlay` client routes
+### Step 2 (done in this slice): `git` and `overlay` client routes
 
 3. **`workspace git`/`overlay` cancellation and op**
    - Go: `workspace_git.go:31-230`, `workspace_overlay.go:31-43,50-101,193-222`,
      `workspace_call.go:14-21`; tar walk `workspace_overlay.go:108-176` has no
      context, so only the control calls are cancellable; `op=workspace`
      (`workspace_command.go` does not re-run `setupLogging` for them).
-   - C++: `workspace_git_create` (`:1150`) and `client_overlay_up` (`:1579`)
-     omit `cancelled`; `workspace_git_ls`/`rm` and `workspace_overlay_names`/
-     `ls`/`rm` already call `workspace_call` (`:374`) which has the predicate,
-     but their failures are reported as `ERROR` lines (`report_failure`), not
-     Go's `cancelled` line; `overlay_tar_walk` (`:1378-1450`) has no check, matching
-     Go.
-   - Fix: set `request.cancelled = &control_call_cancelled` at `:1150` and
-     `:1579`; when a `workspace_call`/direct call fails because
-     `control_call_cancelled()` is active, report the Go `cancelled` line with
-     `op=workspace` and the wrapped message Go produces (e.g.
-     `workspace: listing the gits: context canceled`) and exit 1.
-   - Go-recorded cases (to record in that slice):
-     `cancel-git-ls-sigterm`, `cancel-overlay-ls-sigterm`,
-     `cancel-git-create-sigterm`, `cancel-overlay-create-sigterm` (gated
-     control replies); existing `git-*` and `overlay-*` goldens stay equal.
+   - C++ before this step: `workspace_git_create` and `client_overlay_up`
+     omitted `cancelled`; `workspace_git_ls`/`rm` and `workspace_overlay_names`/
+     `ls`/`rm` already called `workspace_call`, which has the predicate, but
+     their failures were reported as `ERROR` lines (`report_failure`), not
+     Go's `cancelled` line; `overlay_tar_walk` (`:1378-1450`) has no check,
+     matching Go.
+   - Fix (ported): `request.cancelled = &control_call_cancelled` set in
+     `workspace_git_create` and `client_overlay_up`; `report_failure` now
+     follows Go's `Main` rule (`main.go:128-134`): when
+     `control_call_cancelled()` is active it writes the Go `cancelled` line
+     with `op=workspace` and the wrapped message Go produces (e.g.
+     `workspace: listing the gits: context canceled`), else the `ERROR` line;
+     the `down` call failures of `git rm`/`overlay rm` also go through
+     `report_failure`.
+   - Go-recorded cases (recorded in this slice):
+     `cancel-git-ls-sigterm`, `cancel-git-create-sigterm`,
+     `cancel-overlay-ls-sigterm`, `cancel-overlay-create-sigterm` (gated
+     control replies, 587-case golden); existing `git-*` and `overlay-*`
+     goldens stayed equal.
 
 ### Step 3 (later slice): `agent` route
 

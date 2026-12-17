@@ -593,6 +593,13 @@ CASES = [
     # INFO `cancelled` line. These hold the reply until the signal has landed.
     ("cancel-folder-lease-sigterm", ["folder", "lease", "folder-123"]),
     ("cancel-up-control-sigterm", ["up", "-f", "project.yml"]),
+    # WSSIGNAL step 2 (tests/WSSIGNAL-PLAN.md): the git and overlay client
+    # routes relay through the same process-wide context; a stop signal during
+    # their control calls reports the Go `cancelled` line with op=workspace.
+    ("cancel-git-ls-sigterm", ["git", "ls"]),
+    ("cancel-git-create-sigterm", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
+    ("cancel-overlay-ls-sigterm", ["overlay", "ls"]),
+    ("cancel-overlay-create-sigterm", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
 ]
 
 
@@ -2671,6 +2678,45 @@ CASE_CONFIG = {
     # Go's clientUp relays the request under ctx and reports the `cancelled`
     # line with op=up, exit 1.
     "cancel-up-control-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["up"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM during the gated `project` reply of `workspace git ls`: Go's
+    # workspaceGitNames wraps the context error as "listing the gits" and Main
+    # reports the INFO `cancelled` line with op=workspace, exit 1.
+    "cancel-git-ls-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"argv": ["project"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM during the gated `up --source` reply of `workspace git create`:
+    # Go's workspaceGitCreate returns clientUp's context error unwrapped.
+    "cancel-git-create-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["up"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM during the gated `project` reply of `workspace overlay ls`: Go's
+    # workspaceOverlayNames wraps the context error as "listing the overlays"
+    # and Main reports the INFO `cancelled` line with op=workspace, exit 1.
+    "cancel-overlay-ls-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"argv": ["project"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM during the gated `up -kind overlay` reply of `workspace overlay
+    # create`: Go's clientOverlayUp wraps the context error as "overlay create".
+    "cancel-overlay-create-sigterm": {
+        "setup": setup_overlay_mini,
         "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
                    "then_touch": "@CASE@/gate.go"},
         "script": [
