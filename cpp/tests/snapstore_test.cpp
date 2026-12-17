@@ -8,12 +8,15 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 
+#include <chrono>
 #include <regex>
 #include <string>
 
 #include "core/archive_admission.hpp"
 #include "core/archive_snapshot.hpp"
 #include "core/archive_transient.hpp"
+#include "core/cancel_context.hpp"
+#include "core/commands.hpp"
 #include "core/restore_snapshot.hpp"
 #include "core/snapstore.hpp"
 #include "core/snapshot_chain.hpp"
@@ -427,6 +430,61 @@ TEST(Snapstore, UsageFailsOnAnUnreadableEntryLikeGo) {
     auto usage = store.usage("active");
     ::chmod(secret.c_str(), 0700);
     EXPECT_FALSE(usage) << "usage counted past an unreadable directory";
+}
+
+// The Go-recorded usage bound texts (tests/snapstore/go-values.golden): Go's
+// store.Usage ctx deadline is "context deadline exceeded" (git_base.go:57 and
+// overlay_base.go:486 pass WarmSize's rctx), and readOnly.Usage names the
+// operation plus list's wrap (main.go:648, gc.go:434). The fixture blocks
+// Usage in metadata.lock's flock, a store that cannot answer.
+TEST(Snapstore, UsageBoundReturnsGoTimeoutTextWithinTheBound) {
+    ws::test::TempDir dir;
+    auto store = must_open(dir.path());
+    auto mounts = store.prepare("active", "");
+    ASSERT_TRUE(mounts) << mounts.error().text;
+    ASSERT_TRUE(store.commit("blocked", "active"));
+    struct Holder {
+        int fd = -1;
+        ~Holder() {
+            if (fd >= 0) {
+                ::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
+        }
+    } holder;
+    holder.fd = ::open((dir.path() + "/metadata.lock").c_str(), O_RDWR | O_CLOEXEC);
+    ASSERT_GE(holder.fd, 0);
+    ASSERT_EQ(::flock(holder.fd, LOCK_EX | LOCK_NB), 0);
+
+    // An already-expired deadline is Go's store.Usage entry check.
+    ws::CancelContext expired;
+    expired.has_deadline = true;
+    expired.deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto immediate = store.usage("blocked", &expired);
+    ASSERT_FALSE(immediate);
+    EXPECT_EQ(immediate.error().text, snapstore_go_value("usage_deadline"));
+    EXPECT_EQ(immediate.error().errno_value, ETIMEDOUT);
+
+    ws::CancelContext bound;
+    bound.has_deadline = true;
+    bound.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    const auto started = std::chrono::steady_clock::now();
+    auto timed = store.usage("blocked", &bound);
+    const auto elapsed =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    ASSERT_FALSE(timed);
+    EXPECT_EQ(timed.error().text, snapstore_go_value("usage_deadline"));
+    EXPECT_EQ(timed.error().errno_value, ETIMEDOUT);
+    EXPECT_LT(elapsed.count(), 1000) << "blocked usage held its caller " << elapsed.count() << " ms past a 150 ms bound";
+
+    ws::CancelContext parent;
+    parent.has_deadline = true;
+    parent.deadline = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto wrapped = ws::commands::read_only_usage(store, "blocked", 1, &parent);
+    ASSERT_FALSE(wrapped);
+    EXPECT_EQ(wrapped.error().text, snapstore_go_value("usage_bound"));
+    // cmd_list writes "usage of \"NAME\": " before the call's error.
+    EXPECT_EQ("usage of \"blocked\": " + wrapped.error().text, snapstore_go_value("list_usage_bound"));
 }
 
 TEST(Snapstore, PrepareKeepsDirNamedByDocumentWhenDirSyncFailsAfterRename) {

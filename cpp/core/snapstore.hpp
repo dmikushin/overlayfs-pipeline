@@ -167,7 +167,16 @@ public:
     void close();
 
     std::expected<SnapInfo, SnapError> stat(std::string_view key);
-    std::expected<SnapUsage, SnapError> usage(std::string_view key);
+
+    /// usage is Go's store.Usage(ctx, key). With a CTX carrying a deadline or
+    /// a cancellation it runs the store call on its own thread and returns
+    /// when CTX ends (Go's ctx.Err() text: "context deadline exceeded" /
+    /// "context canceled", errno ETIMEDOUT for a deadline), so a store
+    /// blocked in flock or on a hung filesystem cannot hold the caller past
+    /// the bound. Inside the call, as in Go's Usage and diskUsage, CTX is
+    /// checked at entry and per walked entry. A null CTX is the unbounded
+    /// call the Go callers that pass a deadline-less context make.
+    std::expected<SnapUsage, SnapError> usage(std::string_view key, const struct CancelContext *ctx = nullptr);
     std::expected<std::vector<SnapMount>, SnapError> mounts(std::string_view key);
     std::expected<std::vector<SnapMount>, SnapError> prepare(std::string_view key, std::string_view parent);
     std::expected<std::vector<SnapMount>, SnapError> view(std::string_view key, std::string_view parent);
@@ -197,6 +206,7 @@ private:
     ovl::sys::UniqueFd boot_;
     std::vector<std::string> options_;
 
+    std::expected<SnapUsage, SnapError> usage_impl(std::string_view key, const struct CancelContext *ctx);
     std::expected<void, SnapError> with_lock(const std::function<std::expected<void, SnapError>()> &fn);
     std::expected<void, SnapError> refuse_unexplained(const MetaDoc &doc) const;
     std::expected<void, SnapError> recover_txn();

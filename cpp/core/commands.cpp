@@ -1341,8 +1341,8 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
-    auto plugin = dial_snapshot_plugin(cfg.socket,
-                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
+    const int64_t timeout = cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+    auto plugin = dial_snapshot_plugin(cfg.socket, timeout);
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -1363,7 +1363,9 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
     for (const SnapInfo &info : infos) {
         std::string line = info.name + "\t" + std::string(snap_kind_label(info.kind)) + "\t" + info.parent;
         if (usage) {
-            auto used = store->usage(info.name);
+            // Go's list calls readOnly.Usage (gc.go:434, main.go:536): each
+            // snapshot's usage runs within readonly_plugin_timeout_seconds.
+            auto used = read_only_usage(*store, info.name, timeout);
             if (!used) {
                 write_fd(STDERR_FILENO, "usage of \"" + info.name + "\": " + used.error().text + "\n");
                 return 1;
@@ -4307,6 +4309,27 @@ RequestFlagSet parse_flags(const std::vector<std::string> &argv, const std::vect
         else out.values[name] = set.StringValue(name);
     }
     return out;
+}
+
+std::expected<SnapUsage, SnapError> read_only_usage(SnapshotStore &store, std::string_view key,
+                                                    int64_t timeout_seconds, const CancelContext *parent) {
+    // readOnly.bound (main.go:625-638): context.WithTimeout(parent, r.timeout)
+    // around the Usage call, and a call that hits the deadline fails naming
+    // the operation: "plugin unresponsive: Usage KEY timed out after N s".
+    CancelContext ctx;
+    ctx.has_deadline = true;
+    ctx.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_seconds);
+    ctx.cancelled = parent != nullptr ? parent->cancelled : nullptr;
+    if (parent != nullptr && parent->has_deadline && parent->deadline < ctx.deadline) {
+        ctx.deadline = parent->deadline;
+    }
+    auto usage = store.usage(key, &ctx);
+    if (!usage && ctx.error() == "context deadline exceeded") {
+        return std::unexpected(SnapError{SnapErrKind::Other, ETIMEDOUT,
+                                         "plugin unresponsive: Usage " + std::string(key) + " timed out after " +
+                                             std::to_string(timeout_seconds) + " s"});
+    }
+    return usage;
 }
 
 namespace {
@@ -7566,10 +7589,9 @@ uint64_t warm_size(const EngineConfig &cfg, const ProjectConfig &project_cfg, co
         if (records.find(name) == records.end()) {
             continue;
         }
-        if (rctx.done()) {
-            return 0;
-        }
-        auto usage = usage_store->usage(name);
+        // Go passes the same rctx to sn.Usage (git_base.go:57,
+        // overlay_base.go:486), so the bound covers the call itself.
+        auto usage = usage_store->usage(name, &rctx);
         if (usage) {
             return usage->size > 0 ? static_cast<uint64_t>(usage->size) : 0;
         }

@@ -133,6 +133,14 @@ struct EngineConfig {
 /// other command stays the stub.
 bool domain_command(std::string_view name);
 
+/// readOnly.Usage (main.go:648): a snapshot's usage bounded by Go's
+/// readonly_plugin_timeout_seconds; past the deadline the error is Go's
+/// "plugin unresponsive: Usage KEY timed out after N s" (readOnly.bound,
+/// main.go:625-638). PARENT, when given, bounds it like context.WithTimeout.
+std::expected<ws::SnapUsage, ws::SnapError> read_only_usage(ws::SnapshotStore &store, std::string_view key,
+                                                           int64_t timeout_seconds,
+                                                           const CancelContext *parent = nullptr);
+
 /// State-format gate shared by all operator request children. The caller maps a
 /// format refusal to exit 75 and a state read error to exit 1. When found is
 /// non-null, it receives Go's reported on-disk version (zero for a read error).

@@ -9,7 +9,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
+
+// blockingUsageSnapshotter blocks Usage until its context ends, as a plugin
+// that accepts a call and never answers does. Walk names one snapshot so
+// list(ctx, readOnly{...}, true) reaches Usage.
+type blockingUsageSnapshotter struct{ Snapshotter }
+
+func (blockingUsageSnapshotter) Walk(ctx context.Context, fn WalkFunc, _ ...string) error {
+	return fn(ctx, Info{Name: "blocked", Kind: KindCommitted})
+}
+
+func (blockingUsageSnapshotter) Usage(ctx context.Context, _ string) (Usage, error) {
+	<-ctx.Done()
+	return Usage{}, ctx.Err()
+}
 
 func TestRecordSnapstoreGoValues(t *testing.T) {
 	out := os.Getenv("SNAPSTORE_GOLDEN")
@@ -32,6 +47,24 @@ func TestRecordSnapstoreGoValues(t *testing.T) {
 		{ID: "3", Name: "flat-tip", Kind: "committed", Size: 13, Created: 303},
 	}}))
 	ctx := context.Background()
+	// store.Usage's ctx boundary: an expired deadline fails at entry with
+	// context.DeadlineExceeded's text, as WarmSize's rctx does.
+	expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	_, expiredUsage := s.Usage(expiredCtx, "base")
+	if expiredUsage == nil {
+		t.Fatal("Usage with an expired context answered")
+	}
+	// readOnly.Usage (main.go:648) bounds a blocking Usage with its timeout
+	// and names the operation; list (gc.go:434) wraps that error.
+	_, boundUsage := readOnly{blockingUsageSnapshotter{}, time.Second}.Usage(context.Background(), "blocked")
+	if boundUsage == nil {
+		t.Fatal("bounded Usage answered")
+	}
+	listBound := list(context.Background(), readOnly{blockingUsageSnapshotter{}, time.Second}, true)
+	if listBound == nil {
+		t.Fatal("bounded list answered")
+	}
 	flat, depth, err := snapshotDepth(ctx, s, "tip")
 	must(err)
 	usage, err := chainUsage(ctx, s, "tip")
@@ -78,6 +111,7 @@ func TestRecordSnapstoreGoValues(t *testing.T) {
 		{"restore_relative", relative.Error()}, {"restore_exists", exists.Error()}, {"restore_short_space", short.Error()},
 		{"archive_relative", archiveRelative.Error()}, {"archive_exists", archiveExists.Error()}, {"archive_available", fmt.Sprint(h.available())},
 		{"archive_shortfall", shortfall}, {"archive_same_fs", archiveShort}, {"archive_different_fs", different},
+		{"usage_deadline", expiredUsage.Error()}, {"usage_bound", boundUsage.Error()}, {"list_usage_bound", listBound.Error()},
 	}
 	var text strings.Builder
 	for _, value := range values {

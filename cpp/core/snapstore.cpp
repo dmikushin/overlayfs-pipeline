@@ -11,16 +11,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 
+#include "core/cancel_context.hpp"
 #include "core/json_go.hpp"
 #include "core/path_util.hpp"
 #include "core/sysx.hpp"
@@ -53,6 +60,13 @@ SnapError err_kind(SnapErrKind kind, std::string text) {
 
 SnapError err_io(int errno_value, std::string text) {
     return SnapError{SnapErrKind::Other, errno_value, std::move(text)};
+}
+
+// Go's ctx.Err() as a SnapError: a deadline is context.DeadlineExceeded's
+// text and carries ETIMEDOUT; a cancellation is context.Canceled (no errno).
+SnapError context_error(const CancelContext &ctx) {
+    std::string text = ctx.error();
+    return err_io(text == "context deadline exceeded" ? ETIMEDOUT : 0, std::move(text));
 }
 
 SnapError not_found() { return err_kind(SnapErrKind::NotFound, "snapshot: not found"); }
@@ -354,7 +368,10 @@ std::expected<void, SnapError> mkdir_mode(const std::string &path, mode_t mode) 
     }
 }
 
-std::expected<SnapUsage, SnapError> disk_usage(const std::string &root) {
+std::expected<SnapUsage, SnapError> disk_usage(const std::string &root, const CancelContext *ctx = nullptr) {
+    if (ctx != nullptr && ctx->done()) {
+        return std::unexpected(context_error(*ctx));
+    }
     auto root_st = ovl::sys::stdfs::symlink_metadata(root);
     if (!root_st) {
         return std::unexpected(
@@ -364,6 +381,11 @@ std::expected<SnapUsage, SnapError> disk_usage(const std::string &root) {
     std::set<std::pair<dev_t, ino_t>> seen;
     std::function<std::expected<void, SnapError>(const std::string &, const struct stat &)> walk;
     walk = [&](const std::string &path, const struct stat &st) -> std::expected<void, SnapError> {
+        // Go's diskUsage checks ctx.Err() for every walked entry (snapstore.go
+        // ~757): a bound that ends mid-walk stops the scan with ctx's error.
+        if (ctx != nullptr && ctx->done()) {
+            return std::unexpected(context_error(*ctx));
+        }
         const auto key = std::pair<dev_t, ino_t>{st.st_dev, st.st_ino};
         if (seen.insert(key).second) {
             ++usage.inodes;
@@ -1018,7 +1040,66 @@ std::expected<SnapInfo, SnapError> SnapshotStore::stat(std::string_view key) {
     return info;
 }
 
-std::expected<SnapUsage, SnapError> SnapshotStore::usage(std::string_view key) {
+std::expected<SnapUsage, SnapError> SnapshotStore::usage(std::string_view key, const CancelContext *ctx) {
+    if (ctx == nullptr || (!ctx->has_deadline && ctx->cancelled == nullptr)) {
+        return usage_impl(key, nullptr);
+    }
+    if (ctx->done()) {
+        return std::unexpected(context_error(*ctx));
+    }
+    // The bounded call runs on its own thread, the pattern of bounded_fs
+    // (commands.cpp:8711): a store blocked in flock or on a hung filesystem
+    // holds that thread, not the caller, and every caller past the bound gets
+    // ctx's own error. The call is abandoned, not cancelled, so the worker
+    // owns its copy of the store and stops at the next ctx check once the
+    // waiter returns.
+    struct UsageSlot {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        std::expected<SnapUsage, SnapError> result = SnapUsage{};
+    };
+    auto slot = std::make_shared<UsageSlot>();
+    auto abandoned = std::make_shared<std::atomic<bool>>(false);
+    CancelContext worker_ctx;
+    worker_ctx.has_deadline = ctx->has_deadline;
+    worker_ctx.deadline = ctx->deadline;
+    worker_ctx.cancelled = abandoned.get();
+    std::string root = root_;
+    std::string name(key);
+    std::thread([slot, abandoned, root = std::move(root), name = std::move(name), worker_ctx]() {
+        SnapshotStore local;
+        local.root_ = root;
+        auto result = local.usage_impl(name, &worker_ctx);
+        {
+            std::lock_guard<std::mutex> lock(slot->mu);
+            slot->result = std::move(result);
+            slot->done = true;
+        }
+        slot->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lock(slot->mu);
+    for (;;) {
+        const bool finished = ctx->cancelled != nullptr
+                                  ? slot->cv.wait_for(lock, std::chrono::milliseconds(10), [&] { return slot->done; })
+                                  : slot->cv.wait_until(lock, ctx->deadline, [&] { return slot->done; });
+        if (finished) {
+            return std::move(slot->result);
+        }
+        if (ctx->done()) {
+            abandoned->store(true);
+            if (slot->done) {
+                return std::move(slot->result);
+            }
+            return std::unexpected(context_error(*ctx));
+        }
+    }
+}
+
+std::expected<SnapUsage, SnapError> SnapshotStore::usage_impl(std::string_view key, const CancelContext *ctx) {
+    if (ctx != nullptr && ctx->done()) {
+        return std::unexpected(context_error(*ctx));
+    }
     SnapRecord rec;
     bool found = false;
     auto ran = with_lock([&]() -> std::expected<void, SnapError> {
@@ -1048,7 +1129,7 @@ std::expected<SnapUsage, SnapError> SnapshotStore::usage(std::string_view key) {
         return std::unexpected(ran ? not_found() : ran.error());
     }
     if (kind_of(rec.kind) == SnapKind::Active) {
-        auto live = disk_usage(upper(rec.id));
+        auto live = disk_usage(upper(rec.id), ctx);
         if (!live) {
             return std::unexpected(err_io(live.error().errno_value, "snapshot " + go_quote(key) + " upper " + upper(rec.id) +
                                                                         ": " + live.error().text));

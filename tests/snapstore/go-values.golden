@@ -14,3 +14,6 @@ archive_available=50
 archive_shortfall=filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500
 archive_same_fs=archive of up to 60 bytes refused (space): filesystem of /backend has 80 bytes available, need 160; user quota has 50 of 300 bytes left, need 160; backend holds 450 bytes (+60 needed), cap max_backend_bytes=500
 archive_different_fs=archive of up to 80 bytes refused (space): /archive has 79 bytes available
+usage_deadline=context deadline exceeded
+usage_bound=plugin unresponsive: Usage blocked timed out after 1 s
+list_usage_bound=usage of "blocked": plugin unresponsive: Usage blocked timed out after 1 s
