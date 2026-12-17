@@ -1,0 +1,95 @@
+[bad-usage-empty]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)" component=workspaced op=handover request=<id> invocation=<id> pid=<pid> exit=2\n'
+record=<absent>
+
+[bad-usage-two]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)" component=workspaced op=handover request=<id> invocation=<id> pid=<pid> exit=2\n'
+record=<absent>
+
+[non-abs-prefix]
+exit=2
+stdout=''
+stderr='time=<time> level=ERROR msg="usage: workspaced handover PREFIX (absolute; the daemons run PREFIX/current/workspaced)" component=workspaced op=handover request=<id> invocation=<id> pid=<pid> exit=2\n'
+record=<absent>
+
+[missing-entry]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="handover: <fixture>/prefix/current/workspaced: lstat <fixture>/prefix/current: no such file or directory" component=workspaced op=handover request=<id> invocation=<id> pid=<pid> exit=1\n'
+record=<absent>
+
+[no-daemon]
+exit=0
+stdout=''
+stderr='handover: no daemon runs <fixture>/prefix/current/workspaced; nothing handed over (the next start runs <fixture>/prefix/releases/r/workspaced)\n'
+record=<absent>
+
+[config-missing]
+exit=1
+stdout=''
+stderr='handover: daemon pid <pid>: config "<fixture>/prefix/missing.json": config loader: read <fixture>/prefix/missing.json: open <fixture>/prefix/missing.json: no such file or directory; not signalled\n'
+record=<absent>
+
+[config-parse-error]
+exit=1
+stdout=''
+stderr='handover: daemon pid <pid>: config "<fixture>/prefix/bad.json": config loader: parse <fixture>/prefix/bad.json: unexpected EOF; not signalled\n'
+record=<absent>
+
+[config-flag-equals]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: daemon pids [<pid>] have not recorded a serving pid in <fixture>/prefix/control.sock.pid (open <fixture>/prefix/control.sock.pid: no such file or directory\nstrconv.Atoi: parsing "": invalid syntax): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart\n'
+record=<absent>
+
+[config-env]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: daemon pids [<pid>] have not recorded a serving pid in <fixture>/prefix/control.sock.pid (open <fixture>/prefix/control.sock.pid: no such file or directory\nstrconv.Atoi: parsing "": invalid syntax): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart\n'
+record=<absent>
+
+[serving-pid-missing]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: daemon pids [<pid>] have not recorded a serving pid in <fixture>/prefix/control.sock.pid (open <fixture>/prefix/control.sock.pid: no such file or directory\nstrconv.Atoi: parsing "": invalid syntax): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart\n'
+record=<absent>
+
+[serving-pid-mismatch]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: daemon pids [<pid>] have not recorded a serving pid in <fixture>/prefix/control.sock.pid (<nil>): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart\n'
+record=<absent>
+
+[serving-pid-garbage]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: daemon pids [<pid>] have not recorded a serving pid in <fixture>/prefix/control.sock.pid (strconv.Atoi: parsing "abc": invalid syntax): this release of the running daemon has no handover; use install.sh --activate after one `systemctl restart` (which terminates its requests in flight), or restart\n'
+record=<absent>
+
+[record-success]
+exit=0
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: pid <pid> finishes its 3 requests in flight, then exits; pid <pid> (<fixture>/prefix/releases/r/workspaced) serving\n'
+record='{"old_pid":<pid>,"new_pid":<pid>,"new_exe":"<fixture>/prefix/releases/r/workspaced","in_flight":3,"outcome":"handed over","time":"<time>"}\n'
+
+[record-failed-outcome]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: pid <pid> keeps serving: failed: boom\n'
+record='{"old_pid":<pid>,"new_pid":<pid>,"new_exe":"<fixture>/prefix/releases/r/workspaced","in_flight":3,"outcome":"failed: boom","time":"<time>"}\n'
+
+[record-wrong-exe]
+exit=1
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: pid <pid> handed over to pid <pid> running /elsewhere/workspaced, not <fixture>/prefix/releases/r/workspaced (PREFIX/current changed meanwhile?); run the handover again\n'
+record='{"old_pid":<pid>,"new_pid":<pid>,"new_exe":"/elsewhere/workspaced","in_flight":3,"outcome":"handed over","time":"<time>"}\n'
+
+[already-runs-target]
+exit=0
+stdout=''
+stderr='handover <fixture>/prefix/control.sock: pid <pid> already runs <fixture>/prefix/releases/r/workspaced; nothing to do\n'
+record=<absent>
