@@ -3413,12 +3413,31 @@ int serve(const ServerOptions &options) {
     const std::string lock_path = options.socket_path + ".lock";
     struct LockHold {
         int fd = -1;
+        LockHold() = default;
+        explicit LockHold(int raw) : fd(raw) {}
+        LockHold(const LockHold &) = delete;
+        LockHold &operator=(const LockHold &) = delete;
+        LockHold(LockHold &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockHold &operator=(LockHold &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
         ~LockHold() {
             if (fd >= 0) {
                 ::close(fd);
+                fd = -1;
             }
         }
-    } instance_lock;
+    };
+    static_assert(!std::is_copy_constructible_v<LockHold>);
+    static_assert(std::is_move_constructible_v<LockHold>);
+    LockHold instance_lock;
     std::optional<ws::SnapListener> inherited_plugin;
     ovl::sys::UniqueFd inherited_ready;
     int inherited_listen = -1;
