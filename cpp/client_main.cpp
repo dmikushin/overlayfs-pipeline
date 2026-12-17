@@ -2303,9 +2303,31 @@ int workspace_rm(const std::string &name, bool discard) {
         return 1;
     }
     struct LockGuard {
-        int fd;
-        ~LockGuard() { ::close(fd); }
-    } lock_guard{lock_fd};
+        int fd = -1;
+        explicit LockGuard(int raw) : fd(raw) {}
+        LockGuard(const LockGuard &) = delete;
+        LockGuard &operator=(const LockGuard &) = delete;
+        LockGuard(LockGuard &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockGuard &operator=(LockGuard &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
+        ~LockGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+    static_assert(!std::is_copy_constructible_v<LockGuard>);
+    static_assert(std::is_move_constructible_v<LockGuard>);
+    LockGuard lock_guard{lock_fd};
     if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
         return 1;
