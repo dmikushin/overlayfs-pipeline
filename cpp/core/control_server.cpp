@@ -1862,6 +1862,9 @@ struct AgentListenResult {
     }
     AgentListenResult &operator=(AgentListenResult &&other) noexcept {
         if (this != &other) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
             fd = other.fd;
             error = std::move(other.error);
             other.fd = -1;
@@ -1870,6 +1873,7 @@ struct AgentListenResult {
     }
 };
 static_assert(!std::is_copy_constructible_v<AgentListenResult>);
+static_assert(!std::is_copy_assignable_v<AgentListenResult>);
 static_assert(std::is_move_constructible_v<AgentListenResult>);
 
 AgentListenResult listen_agent_socket(const FolderRecord &record, const std::string &path) {
