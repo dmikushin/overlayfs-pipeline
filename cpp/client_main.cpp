@@ -3901,12 +3901,31 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
 
 struct WorkspaceLock {
     int fd = -1;
+    WorkspaceLock() = default;
+    explicit WorkspaceLock(int raw) : fd(raw) {}
+    WorkspaceLock(const WorkspaceLock &) = delete;
+    WorkspaceLock &operator=(const WorkspaceLock &) = delete;
+    WorkspaceLock(WorkspaceLock &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    WorkspaceLock &operator=(WorkspaceLock &&other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
     ~WorkspaceLock() {
         if (fd >= 0) {
             ::close(fd);
+            fd = -1;
         }
     }
 };
+static_assert(!std::is_copy_constructible_v<WorkspaceLock>);
+static_assert(!std::is_copy_assignable_v<WorkspaceLock>);
+static_assert(std::is_move_constructible_v<WorkspaceLock>);
 
 // lockWorkspace (workspace.go:213-227): the container's flock on
 // <state>/NAME.lock, refused when another up/down holds it.
