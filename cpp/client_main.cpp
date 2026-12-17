@@ -47,6 +47,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "sys/process.hpp"
@@ -2019,13 +2020,31 @@ int workspace_down_command(const std::vector<std::string> &args) {
         return 1;
     }
     struct LockCloser {
-        int fd;
+        int fd = -1;
+        explicit LockCloser(int raw) : fd(raw) {}
+        LockCloser(const LockCloser &) = delete;
+        LockCloser &operator=(const LockCloser &) = delete;
+        LockCloser(LockCloser &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockCloser &operator=(LockCloser &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
         ~LockCloser() {
             if (fd >= 0) {
                 ::close(fd);
+                fd = -1;
             }
         }
-    } lock{lock_fd};
+    };
+    static_assert(!std::is_copy_constructible_v<LockCloser>);
+    static_assert(std::is_move_constructible_v<LockCloser>);
+    LockCloser lock{lock_fd};
     if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
         report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
         return 1;
