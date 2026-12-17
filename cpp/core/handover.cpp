@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 extern char **environ;
@@ -878,12 +879,32 @@ struct HeldFds {
     int control_lock = -1;
     int plugin = -1;
     int plugin_lock = -1;
-    ~HeldFds() {
+    HeldFds() = default;
+    HeldFds(const HeldFds &) = delete;
+    HeldFds &operator=(const HeldFds &) = delete;
+    HeldFds(HeldFds &&other) noexcept
+        : control_lock(other.control_lock), plugin(other.plugin), plugin_lock(other.plugin_lock) {
+        other.control_lock = other.plugin = other.plugin_lock = -1;
+    }
+    HeldFds &operator=(HeldFds &&other) noexcept {
+        if (this != &other) {
+            release();
+            control_lock = other.control_lock;
+            plugin = other.plugin;
+            plugin_lock = other.plugin_lock;
+            other.control_lock = other.plugin = other.plugin_lock = -1;
+        }
+        return *this;
+    }
+    ~HeldFds() { release(); }
+    void release() noexcept {
         close_fd(control_lock);
         close_fd(plugin);
         close_fd(plugin_lock);
     }
 };
+static_assert(!std::is_copy_constructible_v<HeldFds>);
+static_assert(std::is_move_constructible_v<HeldFds>);
 
 void answer(int fd, std::string_view refusal = {}) {
     timeval tv {};

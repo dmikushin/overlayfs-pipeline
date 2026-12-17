@@ -299,13 +299,14 @@ using commands_detail::unsupported_format;
 /// the store holds as committed, in EPOCH; "" when nothing is published.
 std::expected<std::string, std::string>
 generation_of(const std::string &repo, const std::string &name, int64_t epoch,
-              const std::vector<std::pair<std::string, SnapKind>> &records) {
-    auto verify = git_in_dir(repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)});
+              const std::vector<std::pair<std::string, SnapKind>> &records,
+              const CancelContext *ctx) {
+    auto verify = git_in_dir(repo, {"rev-parse", "--verify", "--quiet", std::string(kPublishedRef)}, ctx);
     if (!verify) {
         return std::string{}; // nothing published
     }
-    auto history =
-        git_in_dir(repo, {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"});
+    auto history = git_in_dir(repo, {"rev-list", "--first-parent", "--max-count=256", std::string(kPublishedRef), "--"},
+                              ctx);
     if (!history) {
         return std::unexpected("project " + name + ": list the history of " + std::string(kPublishedRef) + ": " +
                                history.error().to_string());

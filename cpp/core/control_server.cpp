@@ -75,6 +75,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace ws::control {
@@ -214,7 +215,14 @@ struct ReadResult {
     /// The line parsed into request (Go readRequest returns the parsed
     /// request even when its descriptor count refuses it).
     bool parsed = false;
+    ReadResult() = default;
+    ReadResult(const ReadResult &) = delete;
+    ReadResult &operator=(const ReadResult &) = delete;
+    ReadResult(ReadResult &&) = default;
+    ReadResult &operator=(ReadResult &&) = default;
 };
+static_assert(!std::is_copy_constructible_v<ReadResult>);
+static_assert(std::is_move_constructible_v<ReadResult>);
 
 void close_fds(std::vector<int> &fds) {
     for (int fd : fds) {
@@ -844,7 +852,42 @@ struct Spawned {
     int pid = -1;
     int report_fd = -1;
     std::string error;
+    Spawned() = default;
+    Spawned(int process, int report, std::string failure)
+        : pid(process), report_fd(report), error(std::move(failure)) {}
+    Spawned(const Spawned &) = delete;
+    Spawned &operator=(const Spawned &) = delete;
+    Spawned(Spawned &&other) noexcept
+        : pid(other.pid), report_fd(other.report_fd), error(std::move(other.error)) {
+        other.pid = -1;
+        other.report_fd = -1;
+    }
+    Spawned &operator=(Spawned &&other) noexcept {
+        if (this != &other) {
+            close_report();
+            pid = other.pid;
+            report_fd = other.report_fd;
+            error = std::move(other.error);
+            other.pid = -1;
+            other.report_fd = -1;
+        }
+        return *this;
+    }
+    ~Spawned() { close_report(); }
+    int release_report_fd() noexcept {
+        const int fd = report_fd;
+        report_fd = -1;
+        return fd;
+    }
+    void close_report() noexcept {
+        if (report_fd >= 0) {
+            ::close(report_fd);
+            report_fd = -1;
+        }
+    }
 };
+static_assert(!std::is_copy_constructible_v<Spawned>);
+static_assert(std::is_move_constructible_v<Spawned>);
 
 // folder_lease.go folderHostProcs: a request child runs in its own PID
 // namespace, so the daemon reads the processes a folder request may name (the
@@ -1249,8 +1292,29 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     unread.release();
     struct FdCloser {
         std::vector<int> *fds;
-        ~FdCloser() { close_fds(*fds); }
-    } fds{&read.fds};
+        explicit FdCloser(std::vector<int> *closing) : fds(closing) {}
+        FdCloser(const FdCloser &) = delete;
+        FdCloser &operator=(const FdCloser &) = delete;
+        FdCloser(FdCloser &&other) noexcept : fds(other.fds) { other.fds = nullptr; }
+        FdCloser &operator=(FdCloser &&other) noexcept {
+            if (this != &other) {
+                if (fds != nullptr) {
+                    close_fds(*fds);
+                }
+                fds = other.fds;
+                other.fds = nullptr;
+            }
+            return *this;
+        }
+        ~FdCloser() {
+            if (fds != nullptr) {
+                close_fds(*fds);
+            }
+        }
+    };
+    static_assert(!std::is_copy_constructible_v<FdCloser>);
+    static_assert(std::is_move_constructible_v<FdCloser>);
+    FdCloser fds{&read.fds};
     auto reply = [&](Reply body) {
         body.request = request_id;
         (void)write_reply(fd, body, options.request_timeout_seconds);
@@ -1375,7 +1439,39 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
         std::thread *watcher;
         std::thread *killer;
         int fd;
-        ~IoJoin() {
+        IoJoin(int *h, std::atomic<bool> *r, std::thread *w, std::thread *k, int c)
+            : hangup(h), replied(r), watcher(w), killer(k), fd(c) {}
+        IoJoin(const IoJoin &) = delete;
+        IoJoin &operator=(const IoJoin &) = delete;
+        IoJoin(IoJoin &&other) noexcept
+            : hangup(other.hangup), replied(other.replied), watcher(other.watcher), killer(other.killer), fd(other.fd) {
+            other.hangup = nullptr;
+            other.replied = nullptr;
+            other.watcher = nullptr;
+            other.killer = nullptr;
+            other.fd = -1;
+        }
+        IoJoin &operator=(IoJoin &&other) noexcept {
+            if (this != &other) {
+                release();
+                hangup = other.hangup;
+                replied = other.replied;
+                watcher = other.watcher;
+                killer = other.killer;
+                fd = other.fd;
+                other.hangup = nullptr;
+                other.replied = nullptr;
+                other.watcher = nullptr;
+                other.killer = nullptr;
+                other.fd = -1;
+            }
+            return *this;
+        }
+        ~IoJoin() { release(); }
+        void release() {
+            if (hangup == nullptr) {
+                return;
+            }
             const char done = 'd';
             const ssize_t woke = ::write(hangup[1], &done, 1);
             (void)woke;
@@ -1389,8 +1485,16 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
             }
             ::close(hangup[0]);
             ::close(hangup[1]);
+            hangup = nullptr;
+            replied = nullptr;
+            watcher = nullptr;
+            killer = nullptr;
+            fd = -1;
         }
-    } io_join{hangup, &replied, &watcher, &killer, fd};
+    };
+    static_assert(!std::is_copy_constructible_v<IoJoin>);
+    static_assert(std::is_move_constructible_v<IoJoin>);
+    IoJoin io_join{hangup, &replied, &watcher, &killer, fd};
     // Go's daemon serves from the document it loaded at its start
     // (daemon.go's cfg); the request child reloads the path itself.
     const commands::EngineConfig *loaded_config = serving;
@@ -1600,11 +1704,11 @@ void handle_connection(const ServerOptions &options, int fd, Peer peer, Admissio
     // namespace's remaining descendants.
     char report[16]{};
     ssize_t report_size = -1;
-    if (child.report_fd >= 0) {
+    if (const int report_fd = child.release_report_fd(); report_fd >= 0) {
         do {
-            report_size = ::read(child.report_fd, report, sizeof report);
+            report_size = ::read(report_fd, report, sizeof report);
         } while (report_size < 0 && errno == EINTR);
-        ::close(child.report_fd);
+        ::close(report_fd);
     }
     int code = kExitFailure;
     if (report_size > 0) {
@@ -1749,7 +1853,24 @@ std::vector<std::string> folder_head_of(const FolderRecord &record) {
 struct AgentListenResult {
     int fd = -1;
     std::string error;
+    AgentListenResult() = default;
+    AgentListenResult(int raw, std::string why) : fd(raw), error(std::move(why)) {}
+    AgentListenResult(const AgentListenResult &) = delete;
+    AgentListenResult &operator=(const AgentListenResult &) = delete;
+    AgentListenResult(AgentListenResult &&other) noexcept : fd(other.fd), error(std::move(other.error)) {
+        other.fd = -1;
+    }
+    AgentListenResult &operator=(AgentListenResult &&other) noexcept {
+        if (this != &other) {
+            fd = other.fd;
+            error = std::move(other.error);
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<AgentListenResult>);
+static_assert(std::is_move_constructible_v<AgentListenResult>);
 
 AgentListenResult listen_agent_socket(const FolderRecord &record, const std::string &path) {
     struct stat parent {};
@@ -2996,11 +3117,11 @@ private:
         });
         char report[16]{};
         ssize_t report_size = -1;
-        if (child.report_fd >= 0) {
+        if (const int report_fd = child.release_report_fd(); report_fd >= 0) {
             do {
-                report_size = ::read(child.report_fd, report, sizeof report);
+                report_size = ::read(report_fd, report, sizeof report);
             } while (report_size < 0 && errno == EINTR);
-            ::close(child.report_fd);
+            ::close(report_fd);
         }
         int code = kExitFailure;
         if (report_size > 0) {
@@ -3351,12 +3472,31 @@ int serve(const ServerOptions &options) {
     const std::string lock_path = options.socket_path + ".lock";
     struct LockHold {
         int fd = -1;
+        LockHold() = default;
+        explicit LockHold(int raw) : fd(raw) {}
+        LockHold(const LockHold &) = delete;
+        LockHold &operator=(const LockHold &) = delete;
+        LockHold(LockHold &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockHold &operator=(LockHold &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
         ~LockHold() {
             if (fd >= 0) {
                 ::close(fd);
+                fd = -1;
             }
         }
-    } instance_lock;
+    };
+    static_assert(!std::is_copy_constructible_v<LockHold>);
+    static_assert(std::is_move_constructible_v<LockHold>);
+    LockHold instance_lock;
     std::optional<ws::SnapListener> inherited_plugin;
     ovl::sys::UniqueFd inherited_ready;
     int inherited_listen = -1;

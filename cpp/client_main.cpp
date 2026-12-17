@@ -47,6 +47,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "sys/process.hpp"
@@ -1369,7 +1370,30 @@ struct OverlayTarResult {
     std::int64_t length = 0;
     std::string sha256;
     Failure failure;
+    OverlayTarResult() = default;
+    OverlayTarResult(const OverlayTarResult &) = delete;
+    OverlayTarResult &operator=(const OverlayTarResult &) = delete;
+    OverlayTarResult(OverlayTarResult &&other) noexcept
+        : ok(other.ok), fd(other.fd), length(other.length), sha256(std::move(other.sha256)),
+          failure(std::move(other.failure)) {
+        other.ok = false;
+        other.fd = -1;
+    }
+    OverlayTarResult &operator=(OverlayTarResult &&other) noexcept {
+        if (this != &other) {
+            ok = other.ok;
+            fd = other.fd;
+            length = other.length;
+            sha256 = std::move(other.sha256);
+            failure = std::move(other.failure);
+            other.ok = false;
+            other.fd = -1;
+        }
+        return *this;
+    }
 };
+static_assert(!std::is_copy_constructible_v<OverlayTarResult>);
+static_assert(std::is_move_constructible_v<OverlayTarResult>);
 
 bool overlay_tar_write(int fd, const std::string &tar_name, std::string_view bytes, ws::Sha256 &digest,
                        Failure &failure) {
@@ -2041,13 +2065,31 @@ int workspace_down_command(const std::vector<std::string> &args) {
         return 1;
     }
     struct LockCloser {
-        int fd;
+        int fd = -1;
+        explicit LockCloser(int raw) : fd(raw) {}
+        LockCloser(const LockCloser &) = delete;
+        LockCloser &operator=(const LockCloser &) = delete;
+        LockCloser(LockCloser &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockCloser &operator=(LockCloser &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
         ~LockCloser() {
             if (fd >= 0) {
                 ::close(fd);
+                fd = -1;
             }
         }
-    } lock{lock_fd};
+    };
+    static_assert(!std::is_copy_constructible_v<LockCloser>);
+    static_assert(std::is_move_constructible_v<LockCloser>);
+    LockCloser lock{lock_fd};
     if (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0) {
         report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
         return 1;
@@ -2304,9 +2346,31 @@ int workspace_rm(const std::string &name, bool discard) {
         return 1;
     }
     struct LockGuard {
-        int fd;
-        ~LockGuard() { ::close(fd); }
-    } lock_guard{lock_fd};
+        int fd = -1;
+        explicit LockGuard(int raw) : fd(raw) {}
+        LockGuard(const LockGuard &) = delete;
+        LockGuard &operator=(const LockGuard &) = delete;
+        LockGuard(LockGuard &&other) noexcept : fd(other.fd) { other.fd = -1; }
+        LockGuard &operator=(LockGuard &&other) noexcept {
+            if (this != &other) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+                fd = other.fd;
+                other.fd = -1;
+            }
+            return *this;
+        }
+        ~LockGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    };
+    static_assert(!std::is_copy_constructible_v<LockGuard>);
+    static_assert(std::is_move_constructible_v<LockGuard>);
+    LockGuard lock_guard{lock_fd};
     if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         report_workspace_error("workspace: container " + name + ": another workspace up/down holds its lock", 1);
         return 1;
@@ -3866,12 +3930,31 @@ ExecResult workspace_exec(const std::string &program, const std::vector<std::str
 
 struct WorkspaceLock {
     int fd = -1;
+    WorkspaceLock() = default;
+    explicit WorkspaceLock(int raw) : fd(raw) {}
+    WorkspaceLock(const WorkspaceLock &) = delete;
+    WorkspaceLock &operator=(const WorkspaceLock &) = delete;
+    WorkspaceLock(WorkspaceLock &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    WorkspaceLock &operator=(WorkspaceLock &&other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
     ~WorkspaceLock() {
         if (fd >= 0) {
             ::close(fd);
+            fd = -1;
         }
     }
 };
+static_assert(!std::is_copy_constructible_v<WorkspaceLock>);
+static_assert(!std::is_copy_assignable_v<WorkspaceLock>);
+static_assert(std::is_move_constructible_v<WorkspaceLock>);
 
 // lockWorkspace (workspace.go:213-227): the container's flock on
 // <state>/NAME.lock, refused when another up/down holds it.

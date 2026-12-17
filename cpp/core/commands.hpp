@@ -166,7 +166,8 @@ int run_generation(const EngineConfig &cfg, const std::vector<std::string> &posi
 /// committed, in EPOCH; "" when nothing is published.
 std::expected<std::string, std::string>
 generation_of(const std::string &repo, const std::string &name, int64_t epoch,
-              const std::vector<std::pair<std::string, SnapKind>> &records);
+              const std::vector<std::pair<std::string, SnapKind>> &records,
+              const CancelContext *ctx = nullptr);
 
 /// dispatch_main's one logging pipeline, used by operator bodies.
 void command_failure(std::string_view message, int code);

@@ -2291,5 +2291,67 @@
     "episodes_after_idle_tick": 1
    }
   }
+ ],
+ "warm": [
+  {
+   "name": "git-history-parent",
+   "project": "alpha",
+   "socket_ok": true,
+   "warm": 1111111
+  },
+  {
+   "name": "git-flat-name",
+   "project": "bravo",
+   "socket_ok": true,
+   "warm": 2222222
+  },
+  {
+   "name": "git-generation-before-flat",
+   "project": "charlie",
+   "socket_ok": true,
+   "warm": 3333333
+  },
+  {
+   "name": "overlay-current-version",
+   "project": "delta",
+   "socket_ok": true,
+   "warm": 6666666
+  },
+  {
+   "name": "overlay-missing-version-snapshot",
+   "project": "echo",
+   "socket_ok": true,
+   "warm": 0
+  },
+  {
+   "name": "overlay-no-versions",
+   "project": "golf",
+   "socket_ok": true,
+   "warm": 0
+  },
+  {
+   "name": "git-no-committed-snapshot",
+   "project": "foxtrot",
+   "socket_ok": true,
+   "warm": 0
+  },
+  {
+   "name": "unknown-kind",
+   "project": "zeta",
+   "socket_ok": true,
+   "warm": 0
+  },
+  {
+   "name": "missing-project",
+   "project": "nosuch",
+   "socket_ok": true,
+   "warm": 0
+  },
+  {
+   "name": "missing-plugin-socket",
+   "project": "alpha",
+   "socket_ok": false,
+   "warm": 0
+  }
  ]
 }

@@ -61,12 +61,11 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
     layout.state = inputs.folder_state_dir.substr(0, inputs.folder_state_dir.rfind('/'));
     // Go's startSpaceLoop sets l.warm (warmSize: the base's snapshot usage via
     // the control client) and l.ceiling (reservationCeiling: 25 % of MemTotal)
-    // just before it books the folders. Nothing calls either of them during
-    // the start: bookFolder computes reservation() only in admit (spaceloop.go
-    // :437), and the port has no admit. The one read that follows is devOf
-    // below (spaceloop.go:576, l.devOf over cfg.Root), and it is kept here
-    // because that function cleans the path it is given (deviceOf's
-    // filepath.Clean).
+    // just before it books the folders; space_loop_inputs and SpaceLoopRunner
+    // carry both hooks, and reservation() reads them only in admit
+    // (spaceloop.go:437). The one read that follows here is devOf below
+    // (spaceloop.go:576, l.devOf over cfg.Root), and it is kept here because
+    // that function cleans the path it is given (deviceOf's filepath.Clean).
     // bookFolder (spaceloop.go:575): every folder found at start is booked at
     // its recorded cap, for its lifetime, on the store's device (devOf).
     const uint64_t dev = sampler.stat_device(clean_path(inputs.root)).value_or(0);
