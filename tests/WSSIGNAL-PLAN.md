@@ -244,40 +244,43 @@ in-flight control call and the command reports Go's `cancelled` line and exit.
      `agent sync` replies, 589-case golden); existing `agent-*` goldens stayed
      equal.
 
-### Step 4 (later slice): local container commands `ps`/`down`/`rm`/`logs`
+### Step 4 (done in this slice): local container commands `ps`/`down`/`rm`/`logs`
 
 5. **`workspace ps|down|rm|logs` and systemctl cancellation parity**
    - Go: `workspace.go:371-473`, `workspace_rm.go:21-156`,
      `workspace_logs.go:51-110`, `workspace_unit.go:72-105` (`sessionCommand`
      at `:89`, `ctx.Err()` checked after the child exits at `:93-95`);
      `op=workspace` (`workspace_command.go:130-147` no re-`setupLogging`).
-   - C++: `workspace_ps_command` (`:1894`), `workspace_down_command` (`:1999`),
-     `workspace_logs_command` (`:2083`), `workspace_rm_command` (`:2403`);
-     `workspace_systemctl` (`:1740-1800`) kills the child on cancel (differs
-     from Go's `sessionCommand`), and failures are reported as `ERROR`
-     (`report_workspace_error`) rather than Go's `cancelled` line.
-   - Fix: make `workspace_systemctl` wait for its child and return
-     `"context canceled"` only after it exits, matching Go; when a route fails
-     while cancellation is active, report the Go `cancelled` line with
-     `op=workspace` and exit 1 (control calls already reach
-     `workspace_call`).
-   - Go-recorded cases (to record in that slice): `cancel-ps-sigterm`,
-     `cancel-down-sigterm`, `cancel-rm-sigterm`, `cancel-logs-sigterm` with a
-     gated stand-in `systemctl`; existing `ps-*`, `down-*`, `rm-*`, `logs-*`
-     goldens stay equal.
+   - C++ before this step: `workspace_ps_command`, `workspace_down_command`,
+     `workspace_logs_command`, `workspace_rm_command` reported the unit-show /
+     stop errors as `ERROR` lines; `workspace_systemctl` killed the child on
+     cancel instead of waiting for it.
+   - Fix (ported): `workspace_systemctl` now waits for its child (and for a
+     spawn failure, still checks the context first as Go does) and returns
+     code -1 / `"context canceled"` only after it exits, matching Go's
+     `sessionCommand` + `ctx.Err()` check; the `workspace_unit_show` /
+     `workspace_stop_unit` failure paths of `ps`/`down`/`logs`/`rm` and `rm`'s
+     release call go through `report_failure`, so a cancelled run reports the
+     Go `cancelled` line with `op=workspace` and exit 1.
+   - Go-recorded cases (recorded in this slice): `ps-cancel-sigterm`,
+     `down-cancel-sigterm`, `rm-cancel-sigterm`, `logs-cancel-sigterm` with a
+     gated stand-in `systemctl` (593-case golden); existing `ps-*`, `down-*`,
+     `rm-*`, `logs-*` and the up-name/run-container cancel goldens stayed
+     equal.
 
 ## Port steps
 
 Plan step count: 4.
 
 1. Write this plan (done in the first commit).
-2. Port Step 1: process-wide SIGINT/SIGTERM handler, control-call predicate,
-   Go `cancelled` line for the control-client routes, unify the existing
-   `up -name`/`run-container` handlers, record `cancel-folder-lease-sigterm`
-   and `cancel-up-control-sigterm` from Go; run
+2. Port Step 1 (done): process-wide SIGINT/SIGTERM handler, control-call
+   predicate, Go `cancelled` line for the control-client routes, unify the
+   existing `up -name`/`run-container` handlers, record
+   `cancel-folder-lease-sigterm` and `cancel-up-control-sigterm` from Go; run
    `cpp/run-tests.sh -R 'Client|Workspace|ControlClient|Flag|Tar|Module|GoFlag'`
    in `release` then `testhooks`; commit.
-3. Port Step 2 (`git`/`overlay`) and Step 3 (`agent`) with their recorded
-   cases; run the same gate; commit(s).
+3. Port Step 2 (`git`/`overlay`, done) and Step 3 (`agent`, done) with their
+   recorded cases; run the same gate; commits.
 4. Port Step 4 (`ps`/`down`/`rm`/`logs` systemctl parity and `cancelled`
-   line) with its recorded cases; run the same gate; commit.
+   line, done) with its recorded cases; run the same gate; commit.
+   Remaining plan steps: none.

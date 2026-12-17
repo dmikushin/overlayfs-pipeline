@@ -605,6 +605,13 @@ CASES = [
     ("cancel-git-create-sigterm", ["git", "create", "--git-root", "ROOT/gits", "v", "gitrepo"]),
     ("cancel-overlay-ls-sigterm", ["overlay", "ls"]),
     ("cancel-overlay-create-sigterm", ["overlay", "create", "v", "ROOT/src", "--git-root", "ROOT/gits"]),
+    # WSSIGNAL step 4 (tests/WSSIGNAL-PLAN.md): the local container commands
+    # call `systemctl --user`; Go's workspaceUserTool waits for the child and
+    # returns ctx.Err() after it exits, and Main reports the `cancelled` line.
+    ("ps-cancel-sigterm", ["ps"]),
+    ("down-cancel-sigterm", ["down", "c1"]),
+    ("rm-cancel-sigterm", ["rm", "c1"]),
+    ("logs-cancel-sigterm", ["logs", "c1"]),
 ]
 
 
@@ -694,6 +701,64 @@ def install_systemctl(case_root, units):
     with open(script_path, "w", encoding="utf-8") as stream:
         stream.write(script)
     os.chmod(script_path, 0o755)
+
+
+# The scripted manager of the WSSIGNAL local-container cases: it records its
+# argv, and on the gated verb touches gate.seen and holds until the recorder
+# has signalled the client and touched gate.go, then answers. Go's
+# workspaceUserTool waits for this child to exit and only then returns
+# ctx.Err() (workspace_unit.go:89-95); C++ must not kill it.
+GATED_SYSTEMCTL_FIXTURE = """#!/bin/sh
+{ for a in "$@"; do printf '<%s>' "$a"; done; printf '\n'; } >> @LOG@
+verb=
+for a in "$@"; do
+  [ "$a" = "--user" ] && continue
+  if [ -z "$verb" ]; then verb=$a; fi
+done
+if [ "$verb" = @GATE_VERB@ ]; then
+  : > @SEEN@
+  tries=0
+  while [ ! -f @GO@ ]; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 1000 ]; then break; fi
+    sleep 0.01
+  done
+fi
+if [ "$verb" = "show" ]; then
+  printf 'ActiveState=inactive\nSubState=dead\nMainPID=0\nResult=success\nExecMainStatus=0\nLoadState=loaded\n'
+  exit 0
+fi
+exit 0
+"""
+
+
+def install_gated_systemctl(case_root, verb):
+    bin_dir = os.path.join(case_root, "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    script = GATED_SYSTEMCTL_FIXTURE.replace("@LOG@", shlex.quote(os.path.join(bin_dir, "systemctl.log")))
+    script = script.replace("@GATE_VERB@", verb)
+    script = script.replace("@SEEN@", shlex.quote(os.path.join(case_root, "gate.seen")))
+    script = script.replace("@GO@", shlex.quote(os.path.join(case_root, "gate.go")))
+    script_path = os.path.join(bin_dir, "systemctl")
+    with open(script_path, "w", encoding="utf-8") as stream:
+        stream.write(script)
+    os.chmod(script_path, 0o755)
+
+
+def gated_local_setup(verb, records=(), log=None, log_name="c1"):
+    def setup(case_root, root, repo):
+        install_gated_systemctl(case_root, verb)
+        for entry in records:
+            name, uid, unit = entry[0], entry[1], entry[2]
+            attachments = entry[3] if len(entry) > 3 else []
+            caches = entry[4] if len(entry) > 4 else None
+            write_workspace_record(case_root, name, attachments, uid=uid, unit=unit, caches=caches)
+        if log is not None:
+            runtime = os.path.join(case_root, "run", "overlayfs-workspace")
+            os.makedirs(runtime, exist_ok=True)
+            with open(os.path.join(runtime, log_name + ".log"), "wb") as stream:
+                stream.write(log)
+    return setup
 
 
 # The fake bwrap of `workspace run-container` cases: it writes each argument,
@@ -2745,6 +2810,42 @@ CASE_CONFIG = {
             {"prefix": ["up"], "stdout": "",
              "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
         ]},
+    # SIGTERM during the gated `systemctl --user show` of `workspace ps`: Go's
+    # workspaceUserTool waits for the child and returns ctx.Err(); Main prints
+    # the INFO `cancelled` line with op=workspace, exit 1.
+    "ps-cancel-sigterm": {
+        "setup": gated_local_setup("show", records=[("c1", None, "overlayfs-workspace-c1.service", [])]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+    },
+    # SIGTERM during the gated `systemctl --user stop` of `workspace down`:
+    # Go finishes the stop, then workspaceUnitShow's own systemctl call also
+    # returns ctx.Err(); Main prints the `cancelled` line, exit 1.
+    "down-cancel-sigterm": {
+        "setup": gated_local_setup(
+            "stop", records=[("c1", None, "overlayfs-workspace-c1.service",
+                              [{"kind": "git", "git": "p", "target": "/work", "folder": "folder-1"}])]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+    },
+    # SIGTERM during the gated `systemctl --user show` of `workspace rm`: Go's
+    # workspaceRm returns workspaceUnitShow's ctx.Err(); cancelled line, exit 1.
+    "rm-cancel-sigterm": {
+        "setup": gated_local_setup("show",
+                                   records=[("c1", None, "overlayfs-workspace-c1.service", [rm_attachment()])]),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+    },
+    # SIGTERM during the gated `systemctl --user show` after `workspace logs`
+    # printed its file: the log stays on stdout, Main prints the cancelled
+    # line, exit 1.
+    "logs-cancel-sigterm": {
+        "setup": gated_local_setup("show",
+                                   records=[("c1", None, "overlayfs-workspace-c1.service", [])],
+                                   log=b"log-before-unit\n"),
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+    },
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):

@@ -1764,6 +1764,11 @@ SystemctlResult workspace_systemctl(const std::vector<std::string> &args) {
     full.insert(full.end(), args.begin(), args.end());
     auto spawned = ws::sysx::spawn_piped_session_env("systemctl", full, workspace_user_tool_env(), "/", true);
     if (!spawned) {
+        if (command_cancel_requested()) {
+            result.code = -1;
+            result.error = "context canceled";
+            return result;
+        }
         const int err = spawned.error();
         if (err == ENOENT) {
             result.error = "exec: \"systemctl\": executable file not found in $PATH";
@@ -1773,18 +1778,15 @@ SystemctlResult workspace_systemctl(const std::vector<std::string> &args) {
         return result;
     }
     ovl::sys::Spawned child = std::move(*spawned);
-    // Go's exec.CommandContext kills a child running when the context ends; a
-    // child started after cancellation runs to completion, and
-    // workspaceUserTool still returns ctx.Err() (workspace_unit.go:93-95).
-    const bool cancelled_at_start = command_cancel_requested();
+    // Go's workspaceUserTool runs the child with sessionCommand (no context
+    // kill) and checks ctx.Err() only after CombinedOutput returns
+    // (workspace_unit.go:89-95): systemctl runs to completion and a cancelled
+    // context is reported as code -1, "context canceled" after it exits.
     child.stdin_write.reset();
     const int out_fd = child.stdout_read.as_raw_fd();
     std::string out;
     char buffer[4096];
     for (;;) {
-        if (!cancelled_at_start && command_cancel_requested() && child.pid > 0) {
-            (void)::kill(child.pid, SIGKILL);
-        }
         pollfd fd{out_fd, POLLIN, 0};
         const int ready = ::poll(&fd, 1, 20);
         if (ready < 0) {
@@ -1952,8 +1954,7 @@ int workspace_ps_command(const std::vector<std::string> &args) {
         const ws::WorkspaceRecord &rec = loaded->value();
         const UnitShowResult show = workspace_unit_show(rec.unit);
         if (!show.error.empty()) {
-            report_workspace_error(show.error, 1);
-            return 1;
+            return report_failure(Failure{show.error, 1});
         }
         const auto field = [&](const std::string &key) -> std::string {
             const auto it = show.fields.find(key);
@@ -2063,8 +2064,7 @@ int workspace_down_command(const std::vector<std::string> &args) {
     const ws::WorkspaceRecord &rec = loaded->value();
     const StopUnitResult stopped = workspace_stop_unit(rec.unit);
     if (!stopped.error.empty()) {
-        report_workspace_error(stopped.error, 1);
-        return 1;
+        return report_failure(Failure{stopped.error, 1});
     }
     // A unit that failed stays failed: reset it so the next up starts clean.
     (void)workspace_systemctl({"reset-failed", rec.unit});
@@ -2200,8 +2200,7 @@ int workspace_logs_command(const std::vector<std::string> &args) {
     }
     const UnitShowResult show = workspace_unit_show(rec.unit);
     if (!show.error.empty()) {
-        report_workspace_error(show.error, 1);
-        return 1;
+        return report_failure(Failure{show.error, 1});
     }
     const auto field = [&](const std::string &key) -> std::string {
         const auto it = show.fields.find(key);
@@ -2336,8 +2335,7 @@ int workspace_rm(const std::string &name, bool discard) {
     }
     const UnitShowResult show = workspace_unit_show(rec.unit);
     if (!show.error.empty()) {
-        report_workspace_error(show.error, 1);
-        return 1;
+        return report_failure(Failure{show.error, 1});
     }
     const auto field = [&](const std::string &key) -> std::string {
         const auto it = show.fields.find(key);
@@ -2395,8 +2393,7 @@ int workspace_rm(const std::string &name, bool discard) {
         }
         const std::optional<Failure> failure = workspace_release_folder(attachment.folder);
         if (failure) {
-            report_workspace_error("workspace: container " + name + ": " + failure->message, failure->exit_code);
-            return failure->exit_code;
+            return report_failure(Failure{"workspace: container " + name + ": " + failure->message, failure->exit_code});
         }
         released.push_back(attachment.folder);
     }

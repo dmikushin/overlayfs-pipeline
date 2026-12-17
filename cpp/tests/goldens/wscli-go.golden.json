@@ -652,6 +652,28 @@
     "stdout": "",
     "systemctl": ""
   },
+  "down-cancel-sigterm": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "gate.go",
+      "gate.seen",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><stop><overlayfs-workspace-c1.service>\n<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "down-error-notfound": {
     "disk": [
       "bin/",
@@ -2200,6 +2222,30 @@
     "stderr": "time=TIME level=ERROR msg=\"container name \\\"Bad\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "logs-cancel-sigterm": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "gate.go",
+      "gate.seen",
+      "run/",
+      "run/overlayfs-workspace/",
+      "run/overlayfs-workspace/c1.log",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": "log-before-unit\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
   "logs-dashdash": {
     "disk": [
@@ -4630,6 +4676,27 @@
     "stderr": "",
     "stdout": "NAME\tSTATE\tGITS\tCACHES\n",
     "systemctl": ""
+  },
+  "ps-cancel-sigterm": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "gate.go",
+      "gate.seen",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
   "ps-extra": {
     "disk": [
@@ -7610,6 +7677,28 @@
     "stderr": "time=TIME level=ERROR msg=\"container name \\\"Bad\\\" must match ^[a-z0-9][a-z0-9-]{0,47}$\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=2\n",
     "stdout": "",
     "systemctl": ""
+  },
+  "rm-cancel-sigterm": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "gate.go",
+      "gate.seen",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": null,
+    "requests": [],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=workspace request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
   "rm-dash-word": {
     "disk": [
