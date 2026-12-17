@@ -66,7 +66,11 @@ SnapError err_io(int errno_value, std::string text) {
 // text and carries ETIMEDOUT; a cancellation is context.Canceled (no errno).
 SnapError context_error(const CancelContext &ctx) {
     std::string text = ctx.error();
-    return err_io(text == "context deadline exceeded" ? ETIMEDOUT : 0, std::move(text));
+    // Compare before the argument that moves TEXT: argument initialization
+    // order is unspecified, and a compiler that moves TEXT first would clear
+    // it before the comparison (measured with g++ 16.2.1 at -O0 and -O2).
+    const bool deadline = text == "context deadline exceeded";
+    return err_io(deadline ? ETIMEDOUT : 0, std::move(text));
 }
 
 SnapError not_found() { return err_kind(SnapErrKind::NotFound, "snapshot: not found"); }
