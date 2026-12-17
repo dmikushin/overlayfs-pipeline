@@ -57,8 +57,9 @@ struct Call {
     std::vector<int> extra_fds;
     /// Go's callRequestReply arranges context.AfterFunc(ctx, conn.Close) and
     /// returns ctx.Err() = "context canceled" when the context ends while the
-    /// reply is awaited (daemon.go:1561-1567). The container bridge passes its
-    /// cancel predicate here; null means no cancellation (every other caller).
+    /// reply is awaited (daemon.go:1561-1567). The workspace client passes its
+    /// process-wide SIGINT/SIGTERM predicate here (main.go:113); null means no
+    /// cancellation (a caller without a context).
     bool (*cancelled)() = nullptr;
 };
 

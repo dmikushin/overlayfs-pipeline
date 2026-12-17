@@ -87,34 +87,39 @@ bool request_id(const std::string &arg) {
 
 int workspace_error_exit = 2;
 
-// The container bridge's cancel context (Go's signal.NotifyContext(SIGINT,
-// SIGTERM), main.go:113): set while `workspace run-container` runs its bridge,
-// checked by the handshake poll and by control calls whose Go call() gets ctx.
-extern volatile sig_atomic_t bridge_cancel_requested;
-volatile sig_atomic_t bridge_cancel_requested = 0;
-// Atomic: the main thread toggles it around the unlease in
-// workspace_release_folder while renewal threads of other leases read it in
-// bridge_control_cancelled.
-std::atomic<bool> bridge_control_cancellable{false};
+// Go's Main installs one process-wide cancel context for the whole program:
+// signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+// (main.go:113-114). main() installs the handler once; a stop signal sets this
+// flag, which every route reads through control_call_cancelled (a cancelled
+// control call closes its connection and returns "context canceled",
+// daemon.go:1599-1603) and through command_cancel_requested (the up -name
+// waits and subprocesses).
+volatile sig_atomic_t client_cancel_requested = 0;
 
-bool bridge_control_cancelled() {
-    return bridge_control_cancellable.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
+void client_cancel_handler(int) {
+    client_cancel_requested = 1;
 }
 
-// Set while `workspace up -name` runs under its signal handlers (Go's Main
-// installs signal.NotifyContext(SIGINT, SIGTERM) for the whole program,
-// main.go:113): systemctl and the wait loops then see the cancelled context.
-std::atomic<bool> command_cancel_installed{false};
+// Atomic: workspace_release_folder turns cancellation off around the bridge's
+// unlease (Go's context.Background(), workspace_bridge.go:221) while renewal
+// threads of other leases read it.
+std::atomic<bool> control_cancel_enabled{true};
 
 bool command_cancel_requested() {
-    return command_cancel_installed.load(std::memory_order_relaxed) && bridge_cancel_requested != 0;
+    return client_cancel_requested != 0;
 }
 
-// Go's ctx is the one signal.NotifyContext installs for the whole program
-// (main.go:113); the bridge and `up -name` each arm a handler for it. Every
-// control call reads it through callRequestReply (daemon.go:1599-1603).
 bool control_call_cancelled() {
-    return bridge_control_cancelled() || command_cancel_requested();
+    return control_cancel_enabled.load(std::memory_order_relaxed) && client_cancel_requested != 0;
+}
+
+void install_client_cancel_handler() {
+    struct sigaction action {};
+    action.sa_handler = client_cancel_handler;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    (void)::sigaction(SIGINT, &action, nullptr);
+    (void)::sigaction(SIGTERM, &action, nullptr);
 }
 
 void report_workspace_error(std::string message, int exit_code, std::string_view op = "workspace") {
@@ -2475,10 +2480,8 @@ BridgeResult bridge_error(std::string message) {
 // ("context canceled"), which main reports as the level=INFO "cancelled" line
 // (main.go:128-132). Before bwrap runs, SIGINT is therefore NOT ignored; inside
 // workspaceRunSandbox SIGINT becomes ignored and SIGTERM/SIGHUP are forwarded
-// to the child (workspace_bridge.go:391-395).
-void bridge_cancel_handler(int) {
-    bridge_cancel_requested = 1;
-}
+// to the child (workspace_bridge.go:391-395). The stop signal is handled once
+// for the whole program by client_cancel_handler (main.go:113).
 
 BridgeResult bridge_cancelled() {
     BridgeResult result;
@@ -2556,7 +2559,7 @@ BridgeResult workspace_wait_go(const std::string &name, int64_t up_pid) {
     std::string seen;
     char buffer[16];
     for (;;) {
-        if (bridge_cancel_requested != 0) {
+        if (client_cancel_requested != 0) {
             return bridge_cancelled();
         }
         pollfd fds[2];
@@ -2661,7 +2664,7 @@ BridgeResult workspace_hold_folder(const std::string &folder, const std::string 
                 // Go's renewal goroutine selects on ctx.Done() (workspace_bridge.go:184):
                 // a stop signal ends the renewal even while the sandbox runs.
                 if (self->cv.wait_for(lock, std::chrono::nanoseconds(every_ns),
-                                      [&] { return self->stop || bridge_cancel_requested != 0; })) {
+                                      [&] { return self->stop || client_cancel_requested != 0; })) {
                     break;
                 }
                 lock.unlock();
@@ -2689,10 +2692,10 @@ void workspace_release_folder(BridgeLease &hold) {
     }
     // Go's release uses context.Background() for the unlease (workspace_bridge.go:221):
     // the drop still runs after the bridge's context was cancelled.
-    const bool previous = bridge_control_cancellable.exchange(false, std::memory_order_relaxed);
+    const bool previous = control_cancel_enabled.exchange(false, std::memory_order_relaxed);
     const WorkspaceCallResult unlease =
         workspace_call({"folder", "-op", "unlease", "-id", hold.folder, "-pid", std::to_string(::getpid())});
-    bridge_control_cancellable.store(previous, std::memory_order_relaxed);
+    control_cancel_enabled.store(previous, std::memory_order_relaxed);
     if (unlease.error) {
         write_stderr_text("workspace: folder " + hold.folder + ": unlease: " + unlease.error->message + "\n");
     }
@@ -3090,7 +3093,7 @@ void bridge_signal_handler(int sig) {
     // Go's signal.NotifyContext cancels ctx on SIGTERM (main.go:113); SIGINT is
     // ignored inside workspaceRunSandbox and SIGHUP does not cancel it.
     if (sig == SIGTERM) {
-        bridge_cancel_requested = 1;
+        client_cancel_requested = 1;
     }
     if (bridge_signal_write_fd >= 0) {
         const unsigned char byte = static_cast<unsigned char>(sig);
@@ -3166,10 +3169,10 @@ BridgeResult workspace_run_sandbox(const std::string &bwrap_bin, const std::stri
     int status = 0;
     bool exited = false;
     // A stop signal that landed after the last control call and before this
-    // function installed its handler set bridge_cancel_requested; Go's ctx is
+    // handler installed by main set client_cancel_requested; Go's ctx is
     // already cancelled when workspaceRunSandbox reaches its select and still
     // starts bwrap, writes READY and then stops the child with SIGTERM.
-    if (bridge_cancel_requested != 0) {
+    if (client_cancel_requested != 0) {
         stopped = SIGTERM;
         (void)::kill(child, SIGTERM);
     }
@@ -3316,12 +3319,16 @@ BridgeResult workspace_bridge(const std::string &name, int64_t up_pid, const std
 
 // Go's logger.Info("cancelled", "after", err.Error(), "exit", code)
 // (main.go:132): the same slog line as report_workspace_error, level INFO,
-// with the after attribute before the exit code.
-void report_workspace_cancelled(const std::string &after, int exit_code) {
+// with the after attribute before the exit code. OP is the command word
+// setupLogging last named (workspace_command.go:61-89): folder, up, sweep,
+// logs (service-logs), status, explain, config, list, head, agent, or
+// workspace for the routes that do not re-run it (git, overlay, ps, down,
+// rm, logs, run-container, up -name).
+void report_workspace_cancelled(const std::string &after, int exit_code, std::string_view op = "workspace") {
     const std::string invocation = ws::control::new_request_id();
     const std::string line = ws::slog_text_line(
         "cancelled",
-        {{"component", "workspace"}, {"op", "workspace"}, {"request", invocation}, {"invocation", invocation},
+        {{"component", "workspace"}, {"op", std::string(op)}, {"request", invocation}, {"invocation", invocation},
          {"pid", std::to_string(::getpid())}, {"after", after}, {"exit", std::to_string(exit_code)}},
         "INFO");
     write_stderr_text(line);
@@ -3345,21 +3352,9 @@ int workspace_run_container_command(const std::vector<std::string> &args) {
         return 2;
     }
     const std::string bwrap_bin = workspace_bwrap_bin(flags.StringValue("bwrap"));
-    struct sigaction cancel_action {};
-    cancel_action.sa_handler = bridge_cancel_handler;
-    cancel_action.sa_flags = SA_RESTART;
-    sigemptyset(&cancel_action.sa_mask);
-    struct sigaction old_int {}, old_term {};
-    bridge_cancel_requested = 0;
-    (void)::sigaction(SIGINT, &cancel_action, &old_int);
-    (void)::sigaction(SIGTERM, &cancel_action, &old_term);
-    bridge_control_cancellable = true;
     const BridgeResult result = workspace_bridge(positional[0], up_pid, bwrap_bin);
-    bridge_control_cancellable = false;
-    (void)::sigaction(SIGINT, &old_int, nullptr);
-    (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (result.error) {
-        if (result.cancelled || bridge_cancel_requested != 0) {
+        if (result.cancelled || command_cancel_requested()) {
             report_workspace_cancelled(result.message, 1);
         } else {
             report_workspace_error(result.message, 1);
@@ -4407,21 +4402,9 @@ int workspace_up_name_command(const std::vector<std::string> &args) {
     // Go's Main runs the whole program under signal.NotifyContext(SIGINT,
     // SIGTERM) (main.go:113); a stop signal cancels ctx and main reports the
     // error as the level=INFO "cancelled" line (main.go:128-132).
-    struct sigaction cancel_action {};
-    cancel_action.sa_handler = bridge_cancel_handler;
-    cancel_action.sa_flags = SA_RESTART;
-    sigemptyset(&cancel_action.sa_mask);
-    struct sigaction old_int {}, old_term {};
-    bridge_cancel_requested = 0;
-    (void)::sigaction(SIGINT, &cancel_action, &old_int);
-    (void)::sigaction(SIGTERM, &cancel_action, &old_term);
-    command_cancel_installed = true;
     const std::optional<Failure> failure = workspace_up(file, name, flags.StringValue("bwrap"));
-    command_cancel_installed = false;
-    (void)::sigaction(SIGINT, &old_int, nullptr);
-    (void)::sigaction(SIGTERM, &old_term, nullptr);
     if (failure) {
-        if (bridge_cancel_requested != 0) {
+        if (command_cancel_requested()) {
             report_workspace_cancelled(failure->message, failure->exit_code);
             return failure->exit_code;
         }
@@ -4508,12 +4491,17 @@ int workspace_frontend(ws::control::Call &request) {
             project_request.argv = {"project", "-project", project};
             project_request.quiet = true;
             project_request.stdout_fd = project_pipe[1];
+            project_request.cancelled = &control_call_cancelled;
             const ws::control::Outcome project_reply = ws::control::call(project_request);
             ::close(project_pipe[1]);
             std::string text;
             char buffer[4096];
             for (ssize_t n; (n = ::read(project_pipe[0], buffer, sizeof buffer)) > 0;) text.append(buffer, static_cast<std::size_t>(n));
             ::close(project_pipe[0]);
+            if (!project_reply.replied && control_call_cancelled()) {
+                report_workspace_cancelled(project_reply.error.empty() ? "context canceled" : project_reply.error, 1, "folder");
+                return 1;
+            }
             if (!project_reply.replied || project_reply.exit_code != 0) return workspace_error_exit;
             std::string repo, ref;
             for (std::size_t at = 0; at < text.size();) {
@@ -4599,6 +4587,9 @@ int workspace_frontend(ws::control::Call &request) {
 } // namespace
 
 int main(int argc, char **argv) {
+    // Go's Main installs one signal.NotifyContext(SIGINT, SIGTERM) for the
+    // whole program before dispatch (main.go:113-120): every route shares it.
+    install_client_cancel_handler();
     ws::control::Call request;
     bool explicit_workspace_program = false;
     for (int i = 1; i < argc; ++i) {
@@ -4680,12 +4671,18 @@ int main(int argc, char **argv) {
     if (request.program == ws::control::Program::Workspace && !request.argv.empty() && request.argv[0] == "cache") {
         return workspace_cache_command(request.argv);
     }
+    request.cancelled = &control_call_cancelled;
+    const std::string cancel_op = request.argv.empty() ? std::string("workspace") : request.argv.front();
     const ws::control::Outcome out = ws::control::call(request);
     if (out.usage) {
         std::fprintf(stderr, "%s\n", out.error.c_str());
         return 2;
     }
     if (!out.replied) {
+        if (control_call_cancelled()) {
+            report_workspace_cancelled(out.error.empty() ? "context canceled" : out.error, 1, cancel_op);
+            return 1;
+        }
         std::fprintf(stderr, "%s\n", out.error.c_str());
         return 1;
     }

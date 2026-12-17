@@ -429,6 +429,38 @@
     "stderr": "fatal: not a git repository (or any of the parent directories): .git\n",
     "stdout": ""
   },
+  "cancel-folder-lease-sigterm": {
+    "disk": [
+      "gate.go",
+      "gate.seen",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"PID\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"lease\",\"-id\",\"folder-123\",\"-pid\",\"PID\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=folder request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
+  "cancel-up-control-sigterm": {
+    "disk": [
+      "gate.go",
+      "gate.seen",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [
+      "cHJvamVjdDogYWxwaGEK"
+    ],
+    "request": "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n",
+    "requests": [
+      "{\"argv\":[\"up\",\"-file-fd\",\"3\"]}\n"
+    ],
+    "stderr": "time=TIME level=INFO msg=cancelled component=workspace op=up request=ID invocation=ID pid=PID after=\"context canceled\" exit=1\n",
+    "stdout": ""
+  },
   "config-flags": {
     "exit": 0,
     "request": "{\"argv\":[\"config\",\"-json\",\"-project\",\"alpha\"]}\n",

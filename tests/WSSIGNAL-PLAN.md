@@ -202,7 +202,7 @@ in-flight control call and the command reports Go's `cancelled` line and exit.
 
 3. **`workspace git`/`overlay` cancellation and op**
    - Go: `workspace_git.go:31-230`, `workspace_overlay.go:31-43,50-101,193-222`,
-     `workspace_call.go:15-21`; tar walk `workspace_overlay.go:108-176` has no
+     `workspace_call.go:14-21`; tar walk `workspace_overlay.go:108-176` has no
      context, so only the control calls are cancellable; `op=workspace`
      (`workspace_command.go` does not re-run `setupLogging` for them).
    - C++: `workspace_git_create` (`:1150`) and `client_overlay_up` (`:1579`)

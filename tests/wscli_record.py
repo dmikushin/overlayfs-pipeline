@@ -587,6 +587,12 @@ CASES = [
     ("up-name-sigterm-midrun-exec", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-sigterm-midrun-fork", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
     ("up-name-sigterm-mid-check", ["up", "-f", "ROOT/c1.yml", "--name", "c1", "--bwrap", "ROOT/bin/bwrap"]),
+    # WSSIGNAL step 1 (tests/WSSIGNAL-PLAN.md): Go's Main installs one
+    # process-wide signal.NotifyContext(SIGINT, SIGTERM), so a stop signal
+    # during any client control call closes the connection and reports the
+    # INFO `cancelled` line. These hold the reply until the signal has landed.
+    ("cancel-folder-lease-sigterm", ["folder", "lease", "folder-123"]),
+    ("cancel-up-control-sigterm", ["up", "-f", "project.yml"]),
 ]
 
 
@@ -2651,6 +2657,26 @@ CASE_CONFIG = {
             {"prefix": ["folder", "-op", "create"], "stdout": '{"id":"x"}'},
             {"prefix": ["folder", "-op", "lease"], "stdout": '{"lease":{"idle_seconds":0}}'},
         ]},
+    # SIGTERM during the gated reply to `workspace folder lease` (the generic
+    # client relay): Go's callRequestReply closes the connection on ctx.Done
+    # and Main prints the INFO `cancelled` line with op=folder, exit 1.
+    "cancel-folder-lease-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["folder", "-op", "lease"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
+    # SIGTERM during the gated reply to the project form of `workspace up`:
+    # Go's clientUp relays the request under ctx and reports the `cancelled`
+    # line with op=up, exit 1.
+    "cancel-up-control-sigterm": {
+        "signal": {"after": "@CASE@/gate.seen", "sig": signal.SIGTERM, "delay": 0.2,
+                   "then_touch": "@CASE@/gate.go"},
+        "script": [
+            {"prefix": ["up"], "stdout": "",
+             "gate": {"marker": "@CASE@/gate.seen", "wait_for": "@CASE@/gate.go"}},
+        ]},
 }
 for _name in ("overlay-create-ok-equals", "overlay-create-root-first", "overlay-create-relative",
               "overlay-create-name-48"):
@@ -3011,6 +3037,7 @@ def run_case(program, cpp, name, args, root, repo, env):
     # directory); keep its golden bytes and treat only the new cases as local.
     up_case = name.startswith("up-name-") and name != "up-name-empty-help"
     local_case = (name.startswith("git-") or name.startswith("overlay-") or
+                  name.startswith("cancel-") or
                   logs_case or rm_case or ps_case or down_case or agent_case or rc_case or up_case)
     systemctl_case = logs_case or rm_case or ps_case or down_case or up_case
     config = CASE_CONFIG.get(name, {})
