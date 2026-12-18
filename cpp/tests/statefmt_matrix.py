@@ -26,6 +26,9 @@ CASES = ("future", "unreadable", "hung", "absent", "current")
 def norm_text(text, root, exact):
     if root:
         text = text.replace(root, "<fixture>")
+    # The daemon runs in the caller's cgroup; the session scope name is the
+    # caller's (tmux-spawn-<uuid>.scope), not the daemon's behaviour.
+    text = re.sub(r"/app\.slice/[^:\s]+\.scope", "/app.slice/<scope>.scope", text)
     text = re.sub(r"time=[^ ]+", "time=<time>", text)
     text = re.sub(r"pid=[^ ]+", "pid=<pid>", text)
     text = re.sub(r"(?:invocation|request)=[^ ]+", lambda m: m.group(0).split("=")[0] + "=<id>", text)

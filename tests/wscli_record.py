@@ -3019,6 +3019,12 @@ def normalize(text, root=None, case_root=None):
         text = text.replace(case_root, "CASE")
     if root:
         text = text.replace(root, "ROOT")
+    # The caller's shell environment leaks into the recorded child env (the
+    # fake bwrap logs `env`): PATH order and `_` depend on the shell that ran
+    # the recorder, not on Go or C++.
+    text = re.sub(r"(PATH=CASE/bin:)[^\n>]*", r"\1<HOSTPATH>", text)
+    text = re.sub(r"(env: PATH=)(?!CASE/bin:)[^\n]*", r"\1<PATH>", text)
+    text = re.sub(r"(\b_=)[^\n>]*", r"\1<UNDERSCORE>", text)
     text = re.sub(r"(/(?:git|overlay)-[^/\s]+-)[0-9]+(\.yml)", r"\1PID\2", text)
     text = re.sub(r"(check-[a-z0-9-]+-)[^/\s<>]+(\.yml)", r"\1PID\2", text)
     text = re.sub(r"time=[^ ]+", "time=TIME", text)
