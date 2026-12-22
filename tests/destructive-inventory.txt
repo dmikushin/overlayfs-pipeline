@@ -213,7 +213,7 @@ overlay_base.go:reclaimOverlayBase	unlink	idempotent:gc.go:sweep (sweep -apply c
 # signed-by: Dario agent (independent reviewer SIGN2, subagent of a94bc19d64b2d82c2) 2026-12-11 37be091
 snapstore.go:discardSnapshotDir	rmtree	idempotent:snapstore_txn.go:recoverTxnLocked (under withLock; deletes snapshots/<id> only when txn.id names it, and only then may txn be cleared. An unexplained directory is not deleted. Also chmods work/work before RemoveAll)
 snapstore.go:saveMeta	overwrite	idempotent:ops.go:writeAtomic (metadata.db is the only transaction record, replaced by rename after fsync: a kill leaves the previous document or the new one. A directory the document does not name, and that is not txn.id, is refused by lostMetadata with no rewrite and no deletion. recoverTxnLocked, under metadata.lock, deletes a directory only when txn names that id, and clears txn only after that delete succeeds. next is never lowered, so the id is not reused)
-reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject.go, a standalone helper built and run only by tests/record_reaper_go.py; it rewrites metadata.db of the recorder's own disposable store under --out, never a service's; the recorder removes the whole --out directory at the start of every run, so a kill inside the truncating os.WriteFile is cleared by the next recording; not linked into workspaced or workspace)
+reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject/reaper_inject.go, a standalone helper built and run only by tests/record_reaper_go.py; it rewrites metadata.db of the recorder's own disposable store under --out, never a service's; the recorder removes the whole --out directory at the start of every run, so a kill inside the truncating os.WriteFile is cleared by the next recording; not linked into workspaced or workspace)
 # Signed by the SIGN125 review (2026-12-22, main 3b90e18a + this branch). Before it the gate was red at 3b90e18a: the
 # scan reads every *.go outside *_test.go, tests/ included, and reaper_inject.go:save (da373cd9) had no row. This
 # branch adds that row and corrects the pass of snapstore.go:discardSnapshotDir (recoverTxnLocked is in
@@ -234,6 +234,23 @@ reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject.go, a 
 # Slice SNAPDUR (task #116, ruling R24, UNSIGNED: no signature above covers these rows) added the three rows of
 # overlay_snapshot.go. The bodies of folder_shadow.go:removeFolder and folder.go:folderRemove changed with it (both call
 # removeTree now); their rows did not.
-overlay_snapshot.go:removeTree	rmtree	idempotent:overlay_snapshot.go:removeTree (its callers rerun it: removeFolder and folderRemove from <id>.remove, takeOverlaySnapshot's leftover by the next overlaySnapshotJob, overlayRestoreJob from <id>.restore; folder_acceptance --only overlaydur, kill points of folder-remove and folder-restore)
+overlay_snapshot.go:removeTree	rmtree	idempotent:overlay_snapshot.go:removeTree (its callers rerun it: removeFolder and folderRemove from <id>.remove, newOverlaySnapshot's leftover by the next overlaySnapshotJob, which itself reruns at the next changed upper, overlayRestoreJob from <id>.restore; folder_acceptance --only overlaydur, kill points of folder-remove and folder-restore)
 overlay_snapshot.go:overlayRestoreLost	gc,unlink	journal
-overlay_snapshot.go:overlayRestoreJob	rename,rmtree	idempotent:folder_shadow.go:recoverRestore (reruns the job: <store>/upper.restore is removed and filled again, an upper in place is left; folder_acceptance --only overlaydur, kill points of folder-restore)
+overlay_snapshot.go:overlayRestoreJob	rename,rmtree	idempotent:folder_shadow.go:recoverRestore (reruns the job: <store>/upper.restore is removed and filled again, an upper in place is left; folder_acceptance --only overlaydur, whose folder-restore kill points are in overlayRestoreLost, before and after this job, none inside it)
+# Signed by the SIGN126 review (2026-12-23, main 6dfd4019 + this branch): 131 rows for 131 derived functions, missing=0
+# stale=0 kinds=0: 27 journal, 3 journal:, 101 idempotent:, 0 none:; 61 kill points in 17 families.
+# Read against the code: the three rows of overlay_snapshot.go; folder_shadow.go:removeFolder and folder.go:folderRemove
+# (kinds and `journal` still true: removeTree runs under <id>.remove, recoverRemove reruns it); and the only other
+# function with a row whose body changed since 3b90e18a, folder.go:folderUnitCommand (two job branches, no new site).
+# The other 125 rows were NOT re-read: they stand on the earlier signatures and their stated limits, plus the derivation.
+# Corrected here, by the signer, so read by nobody else: removeTree's row named takeOverlaySnapshot (the removal is in
+# newOverlaySnapshot); overlayRestoreJob's row said its kill points without saying that none is inside the job;
+# reaper_inject.go:save named the path before 827865e3.
+# Run in a Debian 13 VM, fork eb5db98d: r4_destructive_inventory, r4_journal_points_exported, folder_remove_kill_points
+# and folder_restore_kill_points (git folders) pass. The overlay folder's kills are in folder_acceptance --only
+# overlaydur (25/25), which NO scenario of integration_test.py runs: the gate does not kill overlayRestoreLost.
+# By a probe outside the repository: the restore job SIGKILLed while upper.restore.partial fills, and the fork's daemon
+# while <N>.partial fills; the next pass removed both and the files came back equal.
+# The limits of the derivation stated by SIGN125 stand. This gate accepts any row below or above any signature
+# (signed_list takes the last signed-by line), so only the text of these blocks says what was read.
+# signed-by: Dario agent (reviewer SIGN126, subagent of a94bc19d64b2d82c2) 2026-12-23 6dfd4019
