@@ -348,8 +348,9 @@ whose snapshot is gone and nobody holds.
 
 ## Deploying
 
-What the installing host needs: cmake, ninja, pkg-config, a C++23 compiler (GCC 14 suffices) and the development
-files of libcap, libyaml and zlib, for the invoking user's builds of the two forks; and, when PREFIX is root's,
+What the installing host needs: the forks' build tools (`install.sh` looks for them first and names a missing one),
+pkg-config, a C++23 compiler (GCC 14 suffices) and the development files of libcap, libyaml and zlib, for the
+invoking user's builds of the two forks; and, when PREFIX is root's,
 a Go toolchain at `/usr/bin/go` (root's PATH there is `/usr/bin:/bin`, so `/usr/local/bin/go` is not found).
 `provision.sh` needs `setquota` and a store filesystem mounted with `usrquota`. `/dev/shm` has it only when the
 kernel is built with `CONFIG_TMPFS_QUOTA`, which Debian 13's is not: there give `-s STORE` on another
