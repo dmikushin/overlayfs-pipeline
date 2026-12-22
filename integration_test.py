@@ -2261,10 +2261,9 @@ def _py_sites(path, visit):
 
 
 def _go_sites(pattern):
-    """(file:func, match) for every match of PATTERN in the engine's Go sources: internal/ and cmd/, which repo_layout
-    makes the only places for them besides the recorders under the test directories (GO_TEST_DIRS)."""
+    """(file:func, match) for every match of PATTERN in the engine's Go sources (not tests)."""
     out = []
-    for go in sorted(p for top in ('cmd', 'internal') for p in (HERE / top).rglob('*.go')):
+    for go in sorted(HERE.rglob('*.go')):
         if go.name.endswith('_test.go'):
             continue
         func = ''
