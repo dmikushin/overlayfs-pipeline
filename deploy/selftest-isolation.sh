@@ -11,7 +11,7 @@
 #   canonical_write writing the canonical repository fails with EACCES
 #   private_write   writing the service's private state/config fails with EACCES
 #   allowlist       the daemon refuses serve, init and remove -apply
-#   quota           the service has its own /dev/shm quota and admission reads it
+#   quota           the service has its own quota on the store's filesystem and admission reads it
 #   service_config  the service user cannot replace its config (rename over it)
 #   release         every release file is root's and matches SHA256SUMS
 #   install_env     no deployment step run as root uses the caller's PATH, and the root build ignores the caller's Go module cache
@@ -78,6 +78,10 @@ cleanup() {
     "${S[@]}" systemctl daemon-reload
     if id -u "$name" >/dev/null 2>&1; then
         "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$(dirname "$storeroot")")" || true
+        # provision.sh made the user linger: its systemd manager runs until
+        # stopped, and userdel refuses a user with a process.
+        "${S[@]}" loginctl disable-linger "$name"
+        "${S[@]}" systemctl stop "user@$(id -u "$name").service"
         "${S[@]}" userdel "$name"
     fi
     ! getent group "$name" >/dev/null || "${S[@]}" groupdel "$name"
@@ -193,11 +197,12 @@ if [[ -z $refusals ]]; then record allowlist 0 "serve, init, remove -apply refus
 
 # --- quota -----------------------------------------------------------------------
 limit=$(as_client "$bs" status -json | python3 -c 'import json,sys; print(json.load(sys.stdin).get("quota_limit_bytes", ""))')
-q=$("${S[@]}" quota -w -u "$name" 2>/dev/null | awk '$1 == "tmpfs" || $1 ~ /shm/ {print $4}' | head -1)
+quotafs=$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")
+q=$("${S[@]}" repquota -u "$quotafs" 2>/dev/null | awk -v u="$name" '$1 == u {print $5}' | head -1)
 if [[ $q == 4194304 && $limit == $((4194304 * 1024)) ]]; then
-    record quota 0 "service quota on /dev/shm: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
+    record quota 0 "service quota on $quotafs: hard $q KiB; admission (status) reads quota_limit_bytes=$limit of the service user"
 else
-    record quota 1 "service quota on /dev/shm is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
+    record quota 1 "service quota on $quotafs is '$q' KiB (expected 4194304); status quota_limit_bytes='$limit'"
 fi
 
 # --- memory_limits ----------------------------------------------------------------
