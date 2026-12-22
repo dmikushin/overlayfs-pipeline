@@ -13,7 +13,8 @@
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
 #   -w DIR      directory under which project files may put their path
 #               (path:; repeatable; on an existing config it replaces project_paths);
-#               the service creates its build paths there, so its user must be able to
+#               the service creates its build paths there, so the service's user
+#               must be able to create directories in it
 #   -N          do not enable and start the unit
 #
 # Layout:

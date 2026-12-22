@@ -77,7 +77,7 @@ cleanup() {
     "${S[@]}" rm -f "/etc/systemd/system/$name.service"
     "${S[@]}" systemctl daemon-reload
     if id -u "$name" >/dev/null 2>&1; then
-        "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$(dirname "$storeroot")")" || true
+        "${S[@]}" setquota -u "$name" 0 0 0 0 "$("${S[@]}" findmnt -n -o TARGET --target "$storeroot")" || true
         # provision.sh made the user linger: its systemd manager runs until
         # stopped, and userdel refuses a user with a process.
         "${S[@]}" loginctl disable-linger "$name"

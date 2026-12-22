@@ -322,6 +322,48 @@ std::expected<void, IoError> write_file_nofollow(std::string_view root, std::str
     return {};
 }
 
+/// ROOT/REL is a regular file of mode 0600 that holds exactly DATA
+/// (folder_repo.go repoFileIs). sanitize_folder_repo then leaves it in place:
+/// the repository may be mounted, and the fork keeps a name's inode for the
+/// life of the mount. A replaced file's inode number is free, ext4 gives it to
+/// the next file created through the mount, and the kernel then has one inode
+/// for both: git's index.lock made objects/info/alternates read as empty
+/// ("fatal: bad object HEAD"). Any failure here means "not right": the write
+/// that follows reports it.
+bool repo_file_is(std::string_view root, std::string_view rel, std::string_view data) {
+    auto parent = open_parent_nofollow(root, rel, 0);
+    if (!parent) {
+        return false;
+    }
+    const Fd dir(parent->first);
+    struct stat st {};
+    if (::fstatat(dir.get(), parent->second.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        st.st_mode != (S_IFREG | 0600) || st.st_size != static_cast<off_t>(data.size())) {
+        return false;
+    }
+    const Fd file(::openat(dir.get(), parent->second.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    if (file.get() < 0) {
+        return false;
+    }
+    // One byte more than DATA: a file that grew since the stat is not right.
+    std::string have(data.size() + 1, '\0');
+    std::size_t len = 0;
+    while (len < have.size()) {
+        const ssize_t n = ::read(file.get(), have.data() + len, have.size() - len);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0) {
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        len += static_cast<std::size_t>(n);
+    }
+    return std::string_view(have).substr(0, len) == data;
+}
+
 bool is_whiteout_stat(const struct stat &st) {
     return S_ISCHR(st.st_mode) && st.st_rdev == 0;
 }
@@ -1183,16 +1225,21 @@ std::expected<void, IoError> sanitize_folder_repo(std::string_view repo, std::st
                                             removed.error().to_string()));
         }
     }
-    if (auto wrote = write_file_nofollow(root, "config", ".config.sanitize", folder_repo_config(empty_hooks), 0600, 0);
-        !wrote) {
-        return std::unexpected(fail(wrote.error().errno_value,
-                                    "folder repository " + root + ": rewrite config: " + wrote.error().to_string()));
+    if (const std::string config = folder_repo_config(empty_hooks); !repo_file_is(root, "config", config)) {
+        if (auto wrote = write_file_nofollow(root, "config", ".config.sanitize", config, 0600, 0); !wrote) {
+            return std::unexpected(fail(wrote.error().errno_value, "folder repository " + root +
+                                                                      ": rewrite config: " + wrote.error().to_string()));
+        }
     }
-    if (auto wrote = write_file_nofollow(root, "objects/info/alternates", ".alternates.sanitize",
-                                        std::string(kGitStore) + "/objects\n", 0600, 0700);
-        !wrote) {
-        return std::unexpected(fail(wrote.error().errno_value, "folder repository " + root +
-                                                                  ": rewrite alternates: " + wrote.error().to_string()));
+    if (const std::string alternates = std::string(kGitStore) + "/objects\n";
+        !repo_file_is(root, "objects/info/alternates", alternates)) {
+        if (auto wrote = write_file_nofollow(root, "objects/info/alternates", ".alternates.sanitize", alternates,
+                                            0600, 0700);
+            !wrote) {
+            return std::unexpected(fail(wrote.error().errno_value,
+                                        "folder repository " + root + ": rewrite alternates: " +
+                                            wrote.error().to_string()));
+        }
     }
     for (const char *name : {"commondir", "info/grafts", "objects/info/grafts", "objects/info/http-alternates",
                              "config.worktree"}) {

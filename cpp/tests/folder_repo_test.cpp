@@ -191,6 +191,49 @@ TEST(FolderRepo, ConfigAndAlternatesMatchTemplate) {
     EXPECT_EQ(std::string(ws::kGitStore) + "/objects\n", "/git-store/objects\n");
 }
 
+// TestSanitizeKeepsRightFiles (folder_safepath_test.go): the engine sanitizes a
+// repository that is mounted, and the fork keeps a name's inode for the life of
+// the mount. A right file stays the same file; a wrong one, or one with another
+// mode, is replaced.
+TEST(FolderRepo, SanitizeKeepsRightFiles) {
+    ws::test::TempDir tmp;
+    const std::string repo = tmp.path() + "/repo";
+    std::filesystem::create_directories(repo);
+    const auto sanitize = [&] {
+        const auto done = ws::sanitize_folder_repo(repo, "/hooks");
+        ASSERT_TRUE(done.has_value()) << done.error().to_string();
+    };
+    ASSERT_NO_FATAL_FAILURE(sanitize());
+    for (const std::string rel : {"config", "objects/info/alternates"}) {
+        SCOPED_TRACE(rel);
+        const std::string path = repo + "/" + rel;
+        const std::string right = slurp(path);
+        ASSERT_FALSE(right.empty());
+        // Held open, so the filesystem cannot give its number to a new file.
+        const int held = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(held, 0);
+        ASSERT_NO_FATAL_FAILURE(sanitize());
+        struct stat before {};
+        struct stat after {};
+        EXPECT_EQ(::fstat(held, &before), 0);
+        EXPECT_EQ(::stat(path.c_str(), &after), 0);
+        ::close(held);
+        EXPECT_EQ(before.st_dev, after.st_dev);
+        EXPECT_EQ(before.st_ino, after.st_ino) << "it was right and was replaced";
+
+        std::string wrong = right;
+        wrong[0] = static_cast<char>(wrong[0] ^ 1);
+        write_file(path, wrong);
+        ASSERT_NO_FATAL_FAILURE(sanitize());
+        EXPECT_EQ(slurp(path), right) << "wrong content of the same size stayed";
+
+        ASSERT_EQ(::chmod(path.c_str(), 0666), 0);
+        ASSERT_NO_FATAL_FAILURE(sanitize());
+        ASSERT_EQ(::stat(path.c_str(), &after), 0);
+        EXPECT_EQ(after.st_mode & 07777, 0600u);
+    }
+}
+
 TEST(FolderGitView, CopiesStateNotConfig) {
     ws::test::TempDir dir;
     auto folder = fixture(dir.path());
