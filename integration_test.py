@@ -2906,6 +2906,7 @@ def review_r4_stale_git_locks(tmp):
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
     repo = f.projects / 'p.git'
     tip = f.git(repo, 'rev-parse', 'refs/heads/published')
+    f.d.stop()  # its round (every second here) could remove the stale lock before update-ref below meets it
     (repo / 'refs' / 'r4test').mkdir()
     stale, fresh = repo / 'refs' / 'r4test' / 'x.lock', repo / 'refs' / 'r4test' / 'y.lock'
     stale.write_text('')
