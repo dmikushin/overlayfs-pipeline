@@ -3742,7 +3742,7 @@ def auditbound_dstate_selftest(tmp):
         assert wait_for_socket(work / 'sock' / 's.sock', 5), 'serve did not bind'
         r = subprocess.run([engine, 'status', '-config', c], capture_output=True, text=True, env=base_env)
         check('warm', r.returncode == 0, f'status before the suspend exit={r.returncode}')
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(mnt)], check=True)
         uncache(mnt / 'state')
         (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
         sudo('dmsetup', 'suspend', dev)
@@ -3787,7 +3787,7 @@ def auditbound_dstate_selftest(tmp):
             time.sleep(0.1)
         r = subprocess.run([user, 'status'], capture_output=True, text=True, env=through)
         check('daemon-warm', r.returncode == 0, f'status through the daemon before the suspend (rc={r.returncode})')
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(mnt)], check=True)
         uncache(mnt / 'state')
         uncache(mnt / 'projects')
         (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
@@ -3851,7 +3851,7 @@ def auditbound_dstate_selftest(tmp):
         check('audit-warm', r.returncode == 0, f'status through the audit daemon before the suspend exit={r.returncode}')
         check('audit-counter-zero', 'audit_records_dropped=0' in r.stdout,
               'status shows audit_records_dropped=0 before the suspend: ' + next((l for l in r.stdout.splitlines() if l.startswith('audit_records_dropped')), ''))
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(lmnt)], check=True)
         uncache(lmnt)
         uncache(a)
         sudo('dmsetup', 'suspend', ldev)
