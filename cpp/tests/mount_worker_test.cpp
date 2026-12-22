@@ -264,6 +264,9 @@ TEST(MountWorker, ProjectMinimalRootLayoutMatchesGo) {
     }
     const std::string script = ws::test::read_file(std::string(WS_GOLDENS) + "/root_layout_probe.sh");
     ASSERT_FALSE(script.empty());
+    const std::string go_worker = dir("go-workspaced"), cpp_worker = dir("cpp-workspaced");
+    ASSERT_TRUE(ws::test::private_program_copy(WS_GO_WORKSPACED, go_worker));
+    ASSERT_TRUE(ws::test::private_program_copy(WS_CONTROL, cpp_worker));
     for (const bool network : {false, true}) {
         SCOPED_TRACE(network ? "network" : "project");
         const std::string view = dir.walk("layout-view");
@@ -287,9 +290,9 @@ TEST(MountWorker, ProjectMinimalRootLayoutMatchesGo) {
             probe_args.push_back(source);
             probe_args.push_back(repo);
         }
-        const WorkerLayout go = run_minimal_layout(WS_GO_WORKSPACED, script, payload, view, probe_args,
+        const WorkerLayout go = run_minimal_layout(go_worker.c_str(), script, payload, view, probe_args,
                                                    dir(network ? "go-net.log" : "go.log"));
-        const WorkerLayout cpp = run_minimal_layout(WS_CONTROL, script, payload, view, probe_args,
+        const WorkerLayout cpp = run_minimal_layout(cpp_worker.c_str(), script, payload, view, probe_args,
                                                     dir(network ? "cpp-net.log" : "cpp.log"));
         ASSERT_EQ(go.code, 0) << go.text;
         EXPECT_EQ(cpp.code, go.code) << cpp.text;

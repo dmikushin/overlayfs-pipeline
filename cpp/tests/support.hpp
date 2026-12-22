@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -121,6 +122,25 @@ private:
     // forked copy keeps the parent's pid; -1 after release().
     pid_t parent_;
 };
+
+/// Creates the directory PATH (and missing parents) for a daemon's sockets,
+/// mode 0700 whatever the caller's umask. plugin_listen refuses a socket
+/// directory with any group or other bit, and create_directories alone makes
+/// 0777 & ~umask: 0755 under umask 0022.
+inline bool make_socket_dir(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    return !ec && ::chmod(path.c_str(), 0700) == 0;
+}
+
+/// Copies the program FROM to TO, mode 0700. A mount worker shows its own
+/// binary inside the minimal root, and the mode of a freshly linked binary is
+/// 0777 & ~umask of whoever built it, so a layout test runs such a copy.
+inline bool private_program_copy(const std::string &from, const std::string &to) {
+    std::error_code ec;
+    std::filesystem::copy_file(from, to, ec);
+    return !ec && ::chmod(to.c_str(), 0700) == 0;
+}
 
 /// Death sig of children of this process, set on the main thread before any
 /// test forks (cpp/tests/main.cpp). The kernel drops a thread's parent-death

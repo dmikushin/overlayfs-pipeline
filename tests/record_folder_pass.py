@@ -69,8 +69,10 @@ def folder_record(base: pathlib.Path, folder_id: str) -> dict:
 
 
 def make_fixture(base: pathlib.Path) -> pathlib.Path:
-    for part in ("root", "state/folders", "view", "projects", "socket", "src"):
+    for part in ("root", "state/folders", "view", "projects", "src"):
         (base / part).mkdir(parents=True, exist_ok=True)
+    # The daemon refuses a socket directory that is not 0700.
+    (base / "socket").mkdir(mode=0o700, exist_ok=True)
     (base / "state/format_version").write_text("1\n")
     config = {
         "root": str(base / "root"), "state": str(base / "state"),

@@ -155,7 +155,11 @@ int run_layout_worker(const char *bin, const std::string &script, const std::str
                                   "mount-worker", target, mounts, payload,
                                   "/bin/sh", "-c", script, "sh"};
     args.insert(args.end(), probe_args.begin(), probe_args.end());
+    // The golden's modes are the worker's mkdir and open modes under the
+    // recorder's umask, 0077; Go and the port both leave the umask alone here.
+    const mode_t caller = ::umask(0077);
     ws::test::Exec child("/usr/bin/setsid", args, {}, ws::test::ExecEnv::Inherit, log);
+    ::umask(caller);
     return child.wait();
 }
 
@@ -165,6 +169,9 @@ TEST(Isolation, RootLayoutMatchesGoGolden) {
     ws::test::TempDir dir;
     ASSERT_FALSE(dir.path().empty());
     if (!namespaces_available(dir)) GTEST_SKIP() << "user/mount/PID namespaces unavailable";
+    // The golden's worker binary was 0700.
+    const std::string worker = dir("workspaced");
+    ASSERT_TRUE(ws::test::private_program_copy(WS_CONTROL, worker));
     int rows_equal = 0, rows_total = 0, lines_equal = 0, lines_total = 0;
     for (const ws::json::Value &row : golden->array()) {
         ASSERT_TRUE(row.is_object());
@@ -201,7 +208,7 @@ TEST(Isolation, RootLayoutMatchesGoGolden) {
             ASSERT_TRUE(setup_fork_fixtures(*parsed_mounts, error)) << error;
         }
         const std::string log = dir(name->str() + ".log");
-        const int code = run_layout_worker(WS_CONTROL, script, mounts, payload->dump(), target, probe_args, log);
+        const int code = run_layout_worker(worker.c_str(), script, mounts, payload->dump(), target, probe_args, log);
         ASSERT_EQ(code, 0) << ws::test::read_file(log);
         const std::vector<std::string> got = lines_of(ws::test::read_file(log));
         const std::vector<ws::json::Value> &expected = want->array();

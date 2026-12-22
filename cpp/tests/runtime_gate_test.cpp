@@ -398,7 +398,9 @@ void write_project_record(const std::string &root, bool restart_no) {
 
 bool init_fixture(const std::string &root, const std::string &binary,
                   const std::vector<std::string> &extra = {}) {
-    mkdirs(root + "/p/s");
+    if (!ws::test::make_socket_dir(root + "/p/s")) {
+        return false;
+    }
     std::vector<std::string> words{
         binary,    "init",              "-config",      root + "/p/config.json",
         "-root",   root + "/p/root",    "-socket",      root + "/p/s/plugin.sock",

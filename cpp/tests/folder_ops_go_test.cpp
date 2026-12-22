@@ -376,9 +376,10 @@ TEST(FolderOpsGo, RechainBaseResolutionMatchesRecordedGo) {
 
         ws::test::TempDir dir;
         const std::string fx = dir.path();
-        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "src"}) {
+        for (const char *sub : {"root", "state/folders", "view", "projects", "src"}) {
             ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
         }
+        ASSERT_TRUE(ws::test::make_socket_dir(fx + "/run"));
         {
             std::ofstream(fx + "/state/format_version") << "1\n";
         }
@@ -533,9 +534,10 @@ TEST(FolderOpsGo, RechainBaseChecksMatchRecordedGo) {
 #endif
         ws::test::TempDir dir;
         const std::string fx = dir.path();
-        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "store"}) {
+        for (const char *sub : {"root", "state/folders", "view", "projects", "store"}) {
             ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
         }
+        ASSERT_TRUE(ws::test::make_socket_dir(fx + "/run"));
         {
             std::ofstream(fx + "/state/format_version") << "1\n";
         }
@@ -780,9 +782,10 @@ exit 0
 #endif
         ws::test::TempDir dir;
         const std::string fx = dir.path();
-        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "store", "fakebin"}) {
+        for (const char *sub : {"root", "state/folders", "view", "projects", "store", "fakebin"}) {
             ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
         }
+        ASSERT_TRUE(ws::test::make_socket_dir(fx + "/run"));
         {
             std::ofstream(fx + "/state/format_version") << "1\n";
         }
@@ -1013,9 +1016,10 @@ exit 0
         ASSERT_FALSE(want.exit.empty()) << "Go recording missing in " << WS_PROTOCOL;
         ws::test::TempDir dir;
         const std::string fx = dir.path();
-        for (const char *sub : {"root", "state/folders", "view", "projects", "run", "store", "fakebin"}) {
+        for (const char *sub : {"root", "state/folders", "view", "projects", "store", "fakebin"}) {
             ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
         }
+        ASSERT_TRUE(ws::test::make_socket_dir(fx + "/run"));
         {
             std::ofstream(fx + "/state/format_version") << "1\n";
         }
@@ -1197,9 +1201,10 @@ exit 0
 TEST(FolderOpsGo, RechainGitNullRecordRefusesR22) {
     ws::test::TempDir dir;
     const std::string fx = dir.path();
-    for (const char *sub : {"root", "state/folders", "view", "projects", "run"}) {
+    for (const char *sub : {"root", "state/folders", "view", "projects"}) {
         ASSERT_TRUE(std::filesystem::create_directories(fx + "/" + sub));
     }
+    ASSERT_TRUE(ws::test::make_socket_dir(fx + "/run"));
     std::ofstream(fx + "/state/format_version") << "1\n";
     const std::string config = fx + "/config.json";
     {

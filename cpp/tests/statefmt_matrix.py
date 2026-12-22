@@ -239,7 +239,8 @@ def run_all(go, cpp, base, kind):
     result = {}
     for case in CASES:
         root = os.path.join(base, kind, case)
-        os.makedirs(root)
+        # The plugin socket lives here, and the daemon refuses a socket directory that is not 0700.
+        os.makedirs(root, mode=0o700)
         fixture(go, root, case)
         result[case] = run_daemon(program, kind, root, case)
     return result

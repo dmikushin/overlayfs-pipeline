@@ -626,8 +626,12 @@ std::string normalize_root_path(std::string text, const std::string &root) {
 bool run_daemon_refusal(const std::string &root, const std::vector<std::string> &request_argv,
                         ws::json::Value *out, std::string *why) {
     std::error_code ec;
-    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s", "logs"}) {
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "logs"}) {
         std::filesystem::create_directories(root + "/" + sub, ec);
+    }
+    if (!ws::test::make_socket_dir(root + "/s")) {
+        *why = "create socket directory";
+        return false;
     }
     const std::string config = root + "/config.json";
     if (!write_file_text(config, daemon_fixture_config(root))) {
@@ -772,9 +776,13 @@ bool status_folder_jobs(ws::Server &server, std::vector<ws::json::Value> *jobs, 
 bool run_daemon_release(const std::string &root, const std::vector<std::string> &request_argv,
                         ws::json::Value *out, std::string *why) {
     std::error_code ec;
-    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s", "logs",
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "logs",
                             "folders/f1", "folders/f1/mount", "fakebin"}) {
         std::filesystem::create_directories(root + "/" + sub, ec);
+    }
+    if (!ws::test::make_socket_dir(root + "/s")) {
+        *why = "create socket directory";
+        return false;
     }
     const std::string config = root + "/config.json";
     if (!write_file_text(config, daemon_fixture_config(root))) {
