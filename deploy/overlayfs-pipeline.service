@@ -38,7 +38,7 @@ ExecStartPre=@PREFIX@/current/workspaced check-quota-mount @QUOTAFS@
 # The service's quota (provision.sh -q): a tmpfs quota does not survive a
 # reboot, so it is applied again at every start (B9). "-": a failure is
 # logged and the daemon still starts; its quota check then fails closed.
-ExecStartPre=-+/usr/bin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
+ExecStartPre=-+/usr/sbin/setquota -u @NAME@ 0 @QUOTA_KIB@ 0 0 @QUOTAFS@
 # The release must match the SHA256SUMS install.sh wrote, and bin/ (the
 # fork's FUSE binary) its bin/SHA256SUMS: a release changed
 # after installation is refused here, not started (the daemon execs its

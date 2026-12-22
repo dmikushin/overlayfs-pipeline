@@ -54,7 +54,7 @@ canonical=$home/projects/p.git warm=$store/warm-p
 # Every privileged step runs as root with an empty environment and the
 # system's PATH only: sudo here keeps the caller's PATH, so a relative tool
 # name would resolve through directories the caller can write.
-S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 # Two programs (install.sh builds ./cmd/workspaced and ./cmd/workspace): the
 # client calls below go to the user program `workspace`, which relays them to

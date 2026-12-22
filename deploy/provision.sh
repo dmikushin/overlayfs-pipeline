@@ -2,7 +2,8 @@
 # provision.sh [options] -- create (idempotently) the system user and group,
 # directories, config, store quota and systemd unit of an overlayfs-pipeline
 # service. Run as a user with sudo; every privileged step runs through
-# /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin.
+# /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin (Debian keeps
+# useradd and setquota in /usr/sbin; on Arch it is a link to /usr/bin).
 #
 #   -n NAME     user, group, unit and directory name (default overlayfs-pipeline)
 #   -c USER     client user added to the group NAME (repeatable; default: none)
@@ -41,7 +42,7 @@ while getopts n:c:q:p:w:s:N opt; do
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
-        w) paths+=(-project-path "$OPTARG") ;;
+        w) paths+=("$OPTARG") ;;
         s) storeroot=$OPTARG ;;
         N) start="" ;;
         *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-s STORE] [-N]"; exit 2 ;;
@@ -59,7 +60,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Every privileged step runs as root with an empty environment and the
 # system's PATH only: sudo here keeps the caller's PATH, so a relative tool
 # name would resolve through directories the caller can write.
-S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 
 # The filesystem that will hold the store (STORE itself may not exist yet:
@@ -88,7 +89,7 @@ fi
 
 getent group "$name" >/dev/null || { "${S[@]}" groupadd --system "$name"; say "group $name created"; }
 if ! id -u "$name" >/dev/null 2>&1; then
-    "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
+    "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/sbin/nologin "$name"
     say "user $name created"
 fi
 # Agent folders run in units of the service user's own systemd user manager
@@ -113,8 +114,6 @@ done
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
 config=$home/config.json
 if "${S[@]}" test -e "$config"; then
-    # An existing config gets the configured quota (B9; configs from before
-    # quota_bytes have none), everything else kept.
     # An existing config gets the configured quota (B9; configs from before
     # quota_bytes have none) and, when -w is given, its project_paths: the flag
     # used to reach only `init`, so a re-provision dropped it in silence and
@@ -141,10 +140,12 @@ if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);
     # root then installs its config where only root can write.
     draft=$home/private/.config-draft.json
+    init_paths=()
+    for path in "${paths[@]}"; do init_paths+=(-project-path "$path"); done
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/log/audit.jsonl" \
-        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" >/dev/null
+        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${init_paths[@]}" >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
