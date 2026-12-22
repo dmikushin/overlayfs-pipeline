@@ -90,9 +90,10 @@ std::string config_doc(const std::string &d, uint64_t service_memory_max_bytes) 
 Fixture make_fixture(const ws::test::TempDir &dir, uint64_t service_memory_max_bytes = uint64_t{1} << 30) {
     Fixture f;
     f.root = dir.path();
-    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha", "s"}) {
+    for (const char *sub : {"store", "state/folders", "view", "projects", "src/alpha"}) {
         fs::create_directories(fs::path(f.root) / sub);
     }
+    EXPECT_TRUE(ws::test::make_socket_dir(f.root + "/s"));
     write_text(f.root + "/projects/alpha.json",
                "{\"file\":\"version: 1\\nproject: alpha\\npath: " + f.root +
                    "/src/alpha\\n\",\"epoch\":3,\"down\":false}\n");

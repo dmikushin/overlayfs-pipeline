@@ -52,7 +52,8 @@ def mode(path):
 
 def run_daemon(kind, binary, go_binary, fixture):
     root = fixture / kind
-    root.mkdir(parents=True)
+    # The plugin socket lives here, and the daemon refuses a socket directory that is not 0700.
+    root.mkdir(mode=0o700, parents=True)
     config = root / 'config.json'
     control = root / 'control.sock'
     plugin = root / 'plugin.sock'
