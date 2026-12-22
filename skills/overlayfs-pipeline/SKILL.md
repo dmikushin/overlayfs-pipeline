@@ -34,7 +34,11 @@ deploy/negative-controls.py MUTDIR [NAME...]        # one mutant per protection;
 `tests/scratch_paths.py` prints the host paths the suites use (`$OVERLAYFS_PIPELINE_SCRATCH`, else
 `CHECKOUT/.scratch`). The folder scenarios need the fuse-overlayfs fork (`deploy/build-fuse-overlayfs.sh
 SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py` must pass 24/24) and the legacy fixture
-`tests/legacy_wt.py`. Every safety mechanism needs a negative control: remove the mechanism and show the
+`tests/legacy_wt.py`. A full run of `integration_test.py` also needs: the fork at `OUT/bin/fuse-overlayfs`
+(`compose_path_only` runs the binary of OUT itself); `user_allow_other` in `/etc/fuse.conf` (folder mounts use
+`allow_other`; without it the folder's unit exits 1); `FOLDER_FUSE` (the fork binary) and `FOLDER_BWRAP` (a directory
+with `_bwrap.so` and `libbwrap.so.0` from `third_party/bubblewrap`); the system users `overlayfs-pipeline-exp`
+(lingering) and `overlayfs-pipeline-exp-agent` (a member of the first one's group). Every safety mechanism needs a negative control: remove the mechanism and show the
 matching scenario fails.
 
 ## The two programs
