@@ -191,6 +191,11 @@ func newOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord) error
 		return fmt.Errorf("folder %s: read its upper: %w", r.ID, err)
 	}
 	if r.Snapshot != nil && r.Snapshot.State == full {
+		if r.Pending != nil && r.Pending.Op == "snapshot" {
+			// Of a killed job; what it left on the disk goes with the next one.
+			r.Pending = nil
+			return saveFolder(cfg, r)
+		}
 		return nil
 	}
 	old, n := r.Snapshot, 0
@@ -541,6 +546,9 @@ func overlayRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why s
 		from = dir
 		if unusable != "" {
 			r.Lost = &folderLost{At: time.Now().UTC().Format(time.RFC3339), Reason: unusable, Store: why}
+			// A killed attempt's restore ends here: while it is pending, every
+			// pass would answer "busy" instead of the loss.
+			r.Pending = nil
 			if err := saveFolder(cfg, r); err != nil {
 				return nil, err
 			}

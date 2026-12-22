@@ -1678,6 +1678,41 @@ def overlay_durability(e):
     r = e.bs("folder", "release", "od2", check_rc=False)
     check("overlaydur_lost_folder_releases", r.returncode == 0 and view("od2") is None, r.stderr[-400:])
 
+    # A restore whose job is killed, with the snapshot gone by then: lost, not for ever busy with that restore.
+    f6 = new("od6")
+    e.as_agent("sh", "-c", 'echo w > "$1/w"', "sh", f6["mount"])
+    _, t = tick("od6")
+    hooks, gate = os.path.join(e.svc, "test-hooks"), os.path.join(e.svc, "od-gate")
+    e.as_svc("sh", "-c", 'mkdir -p "$1" && : > "$2" && printf "%s restore\\n" "$2" > "$1/JOB_GATE"', "sh", hooks, gate)
+    holder = subprocess.Popen(["sudo", "-n", "-u", SVC, "flock", "-x", gate, "sh", "-c", "echo held; read x"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd="/")
+    holder.stdout.readline()
+    lose("od6")
+    first = subprocess.Popen(["sudo", "-n", "-u", SVC, "/usr/bin/env", "-i", "PATH=/usr/bin", "XDG_RUNTIME_DIR=" + e.xdg,
+                              "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus" % e.xdg, e.service_bs, "folder", "-config", e.config,
+                              "-op", "tick", "-id", "od6"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
+    unit, pending = "", ""
+    for _ in range(200):  # the job of this pass or of the daemon's
+        units = e.as_svc("systemctl", "--user", "list-units", "--plain", "--no-legend", "--state=active", SVC + "-folder-job@od6.*").stdout.split()
+        pending = (json.loads(e.root("cat", os.path.join(e.svc, "state", "folders", "od6.json")).stdout).get("pending") or {}).get("op", "")
+        if units and pending == "restore":
+            unit = units[0]
+            break
+        time.sleep(0.05)
+    e.root("rm", "-rf", os.path.dirname(t.get("snapshot", "/none/none/none")))
+    e.as_svc("systemctl", "--user", "kill", "-s", "KILL", unit or "none", check_rc=False)
+    first.wait()
+    holder.stdin.close()
+    holder.wait()
+    e.as_svc("rm", "-f", hooks + "/JOB_GATE", gate)
+    _, t1 = tick("od6")
+    _, t2 = tick("od6")
+    rec = json.loads(e.root("cat", os.path.join(e.svc, "state", "folders", "od6.json")).stdout)
+    r = e.bs("folder", "release", "od6", check_rc=False)
+    check("overlaydur_killed_restore_job_then_lost", unit != "" and "cannot be read" in str(t2.get("lost")) and "busy" not in t2 and
+          "pending" not in rec and r.returncode == 0 and view("od6") is None,
+          "unit=%r pending_then=%r first=%r second=%r pending_now=%r release=%d" % (unit, pending, t1, t2, rec.get("pending"), r.returncode))
+
     def snapshots(fid):
         return e.root("sh", "-c", 'ls -d "$1"/shadow/od/snapshots/"$2" "$1"/projects/od/snapshots/"$2" 2>/dev/null; true', "sh", e.svc, fid).stdout.split()
 

@@ -429,6 +429,25 @@ func TestOverlaySnapshotTextSaysWhatIsMissing(t *testing.T) {
 	}
 }
 
+// TestOverlaySnapshotClearsAKilledJobsPending: a snapshot job that was killed
+// leaves its operation pending; the pass that finds the recorded snapshot
+// current has nothing to run and ends it.
+func TestOverlaySnapshotClearsAKilledJobsPending(t *testing.T) {
+	cfg := overlayTestConfig(t)
+	r := &folderRecord{ID: "o", Project: "p", Kind: overlayKindName, Store: filepath.Join(cfg.Root, "folders", "o"),
+		Pending: &folderPending{Op: "snapshot", Dir: filepath.Join(cfg.State, "2")}}
+	mustAll(t, os.MkdirAll(r.upper(), 0700))
+	_, full, err := overlayUpperState(r.upper())
+	mustAll(t, err)
+	r.Snapshot = &overlaySnapshot{Dir: filepath.Join(cfg.State, "1"), State: full}
+	mustAll(t, saveFolder(cfg, r), takeOverlaySnapshot(context.Background(), cfg, r))
+	after, err := loadFolder(cfg, "o")
+	mustAll(t, err)
+	if after.Pending != nil || after.Snapshot == nil || after.Snapshot.Dir != r.Snapshot.Dir {
+		t.Fatalf("pending = %+v, snapshot = %+v, want none pending and the recorded snapshot", after.Pending, after.Snapshot)
+	}
+}
+
 // TestOverlaySnapshotFailuresCarryTheForksReason: the fork's refusal and the
 // absence of a daemon each reach the job's error, and neither prints a report.
 func TestOverlaySnapshotFailuresCarryTheForksReason(t *testing.T) {

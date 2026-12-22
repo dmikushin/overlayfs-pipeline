@@ -320,4 +320,6 @@ shadow/*/snapshots/*	overlay_snapshot.go:overlaySnapshotJob	first snapshot to re
 shadow/*/snapshots/*/**	fork fuse-overlayfs --snapshot (<N>, built as <N>.partial)	until the next snapshot is recorded, or with the folder	overlay_snapshot.go:takeOverlaySnapshot; overlaySnapshotJob (what a kill left)
 backend/folders/*/control.sock	fork fuse-overlayfs (control=, overlay folders)	with its store	removed with the store; a new daemon replaces a dead one's
 backend/folders/*/upper.restore	overlay_snapshot.go:overlayRestoreJob	one restore job	renamed to upper, or removed by the next attempt
-backend/folders/*/upper.restore/**	fork fuse-overlayfs (restore=, built as upper.restore.partial)	with upper.restore	with it
+backend/folders/*/upper.restore/**	fork fuse-overlayfs (restore=: the filled upper.restore.partial renamed over it)	with upper.restore	with it
+backend/folders/*/upper.restore.partial	fork fuse-overlayfs (restore=)	one restore job	renamed to upper.restore; after a kill removed by the next attempt (overlay_snapshot.go:overlayRestoreJob) or with the store
+backend/folders/*/upper.restore.partial/**	fork fuse-overlayfs (restore=)	with upper.restore.partial	with it
