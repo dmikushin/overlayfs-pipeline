@@ -119,11 +119,15 @@ func sanitizeFolderRepo(repo, emptyHooks string) error {
 			return fmt.Errorf("folder repository %s: remove whiteout %s: %w", repo, rel, err)
 		}
 	}
-	if err := writeFileNoFollow(repo, "config", ".config.sanitize", folderRepoConfig(emptyHooks), 0o600, time.Time{}, 0); err != nil {
-		return fmt.Errorf("folder repository %s: rewrite config: %w", repo, err)
+	if config := folderRepoConfig(emptyHooks); !repoFileIs(repo, "config", config) {
+		if err := writeFileNoFollow(repo, "config", ".config.sanitize", config, 0o600, time.Time{}, 0); err != nil {
+			return fmt.Errorf("folder repository %s: rewrite config: %w", repo, err)
+		}
 	}
-	if err := writeFileNoFollow(repo, "objects/info/alternates", ".alternates.sanitize", []byte(gitStore+"/objects\n"), 0o600, time.Time{}, 0o700); err != nil {
-		return fmt.Errorf("folder repository %s: rewrite alternates: %w", repo, err)
+	if !repoFileIs(repo, "objects/info/alternates", []byte(gitStore+"/objects\n")) {
+		if err := writeFileNoFollow(repo, "objects/info/alternates", ".alternates.sanitize", []byte(gitStore+"/objects\n"), 0o600, time.Time{}, 0o700); err != nil {
+			return fmt.Errorf("folder repository %s: rewrite alternates: %w", repo, err)
+		}
 	}
 	for _, name := range []string{"commondir", "info/grafts", "objects/info/grafts", "objects/info/http-alternates", "config.worktree"} {
 		if err := removeNoFollow(repo, name); err != nil {
@@ -131,6 +135,22 @@ func sanitizeFolderRepo(repo, emptyHooks string) error {
 		}
 	}
 	return nil
+}
+
+// repoFileIs: REPO/REL is a regular file of mode 0600 that holds exactly
+// DATA. sanitizeFolderRepo then leaves it in place: the repository may be
+// mounted, and the fork keeps a name's inode for the life of the mount. A
+// replaced file's inode number is free, ext4 gives it to the next file
+// created through the mount (tmpfs never reuses one), and the kernel then has
+// one inode for both: git's index.lock made objects/info/alternates read as
+// empty, and every git status in the container failed with "bad object HEAD".
+func repoFileIs(repo, rel string, data []byte) bool {
+	st, err := lstatNoFollow(repo, rel)
+	if err != nil || st.Mode != unix.S_IFREG|0o600 || st.Size != int64(len(data)) {
+		return false
+	}
+	have, err := readFileNoFollow(repo, rel)
+	return err == nil && bytes.Equal(have, data)
 }
 
 // folderGitEnv: the environment of every engine-side git run for a folder.
