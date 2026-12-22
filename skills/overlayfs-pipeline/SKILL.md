@@ -23,7 +23,7 @@ record evidence against the exact revision.
 ```sh
 GO111MODULE=on go build -tags testhooks -o OUT/ ./cmd/workspaced ./cmd/workspace   # OUT outside the checkout; test build for integration_test.py
 GO111MODULE=on go build -o OUT/ ./cmd/workspaced ./cmd/workspace                  # release builds (no hooks)
-GO111MODULE=on go test -count=1 ./...                                             # unit tests (internal/engine)
+GO111MODULE=on go test -count=1 ./cmd/... ./internal/...                          # unit tests (internal/engine); the packages under tests/ are recorders, run by their own scripts
 python3 integration_test.py OUT/workspaced                                        # every scenario; the ones that mount or suspend a filesystem need passwordless sudo
 python3 integration_test.py OUT/workspaced -k NAME                                # one scenario
 python3 integration_test.py OUT/workspaced -k engine_has_no_project_identifiers   # deny-list over engine sources and documents
