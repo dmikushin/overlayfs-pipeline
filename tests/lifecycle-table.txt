@@ -314,12 +314,22 @@ mount:backend/folders/*/scratch-gitstate/view	folder_gitstate_go.go:folderGitSta
 # The folder life of b6life is a git folder's and does not picture them.
 projects/*/snapshots	overlay_snapshot.go:overlaySnapshotJob (MkdirAll)	project lifetime	with projects/* (git_source.go:down -purge)
 projects/*/snapshots/*	overlay_snapshot.go:overlaySnapshotJob	first snapshot to release or reap	folder_shadow.go:removeFolder (after a kill recoverRemove)
-projects/*/snapshots/*/**	fork fuse-overlayfs --snapshot (<N>, built as <N>.partial)	until the next snapshot is recorded, or with the folder	overlay_snapshot.go:takeOverlaySnapshot; overlaySnapshotJob (what a kill left)
+projects/*/snapshots/*/**	fork fuse-overlayfs --snapshot (<N>, built as <N>.partial)	until the next snapshot is recorded, or with the folder	overlay_snapshot.go:newOverlaySnapshot; overlaySnapshotJob (what a kill left)
 shadow/*/snapshots	overlay_snapshot.go:overlaySnapshotJob (MkdirAll)	project lifetime	with shadow/* (git_source.go:down -purge)
 shadow/*/snapshots/*	overlay_snapshot.go:overlaySnapshotJob	first snapshot to release or reap	folder_shadow.go:removeFolder (after a kill recoverRemove)
-shadow/*/snapshots/*/**	fork fuse-overlayfs --snapshot (<N>, built as <N>.partial)	until the next snapshot is recorded, or with the folder	overlay_snapshot.go:takeOverlaySnapshot; overlaySnapshotJob (what a kill left)
+shadow/*/snapshots/*/**	fork fuse-overlayfs --snapshot (<N>, built as <N>.partial)	until the next snapshot is recorded, or with the folder	overlay_snapshot.go:newOverlaySnapshot; overlaySnapshotJob (what a kill left)
 backend/folders/*/control.sock	fork fuse-overlayfs (control=, overlay folders)	with its store	removed with the store; a new daemon replaces a dead one's
-backend/folders/*/upper.restore	overlay_snapshot.go:overlayRestoreJob	one restore job	renamed to upper, or removed by the next attempt
+backend/folders/*/upper.restore	overlay_snapshot.go:overlayRestoreJob	one restore job	renamed to upper; after a kill removed by the next attempt or with the store
 backend/folders/*/upper.restore/**	fork fuse-overlayfs (restore=: the filled upper.restore.partial renamed over it)	with upper.restore	with it
 backend/folders/*/upper.restore.partial	fork fuse-overlayfs (restore=)	one restore job	renamed to upper.restore; after a kill removed by the next attempt (overlay_snapshot.go:overlayRestoreJob) or with the store
 backend/folders/*/upper.restore.partial/**	fork fuse-overlayfs (restore=)	with upper.restore.partial	with it
+# Signed by the SIGN126 review (2026-12-23, main 6dfd4019 + this branch): 209 rows. Read against the code: the 11 rows of
+# slice SNAPDUR above, the fork's side at eb5db98d. Corrected here, by the signer: the two snapshots/*/** rows named
+# takeOverlaySnapshot (newOverlaySnapshot removes the previous one); upper.restore also goes with the store.
+# The other 198 rows were NOT re-read. b6_lifecycle_table passes (746 paths, 8 mounts, unmatched 0), but its life is a git
+# folder's and pictures none of the 11. They were matched with b6_match against overlay folders' pictures: projects/*
+# (tmpfs backend), shadow/* (ext4 backend), control.sock and upper.restore from real paths; upper.restore.partial and its
+# content were seen on disk in a killed job; upper.restore/** (whole, before its rename) was matched by name only.
+# KNOWN GAP, not covered: state/folders/*.create (folder.go:saveCreateJournal) has no row. b43f6825 deleted it with the
+# adopt rows although folderCreate still writes it; the gate's pictures are taken after the create, so it stays green.
+# signed-by: Dario agent (reviewer SIGN126, subagent of a94bc19d64b2d82c2) 2026-12-23 6dfd4019
