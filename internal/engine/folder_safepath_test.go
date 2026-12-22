@@ -142,6 +142,46 @@ func TestSanitizeRewrites(t *testing.T) {
 	}
 }
 
+// The engine sanitizes a repository that is mounted (shadow, rechain). The fork
+// keeps a name's inode for the life of the mount, so replacing a file that is
+// already right frees the inode behind it: on ext4 git's next index.lock got
+// that number, and the container's git read an empty objects/info/alternates
+// ("fatal: bad object HEAD"). A right file stays the same file; a wrong one,
+// or one with another mode, is replaced.
+func TestSanitizeKeepsRightFiles(t *testing.T) {
+	repo := t.TempDir()
+	must(t, sanitizeFolderRepo(repo, "/hooks"))
+	for _, rel := range []string{"config", "objects/info/alternates"} {
+		path := filepath.Join(repo, rel)
+		before, err := os.Stat(path)
+		must(t, err)
+		right, err := os.ReadFile(path)
+		must(t, err)
+		// Held open, so the filesystem cannot give its number to a new file.
+		held, err := os.Open(path)
+		must(t, err)
+		defer held.Close()
+		must(t, sanitizeFolderRepo(repo, "/hooks"))
+		after, err := os.Stat(path)
+		must(t, err)
+		if !os.SameFile(before, after) {
+			t.Errorf("%s was right and was replaced", rel)
+		}
+		wrong := append([]byte{}, right...)
+		wrong[0] ^= 1
+		must(t, os.WriteFile(path, wrong, 0600))
+		must(t, sanitizeFolderRepo(repo, "/hooks"))
+		if data, _ := os.ReadFile(path); string(data) != string(right) {
+			t.Errorf("%s of the same size kept wrong content %q", rel, data)
+		}
+		must(t, os.Chmod(path, 0666))
+		must(t, sanitizeFolderRepo(repo, "/hooks"))
+		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
+			t.Errorf("%s keeps mode %v (%v)", rel, st.Mode(), err)
+		}
+	}
+}
+
 // linkSubmodules writes <upper>/<module>/.git; the upper may be a lost
 // folder's (restore), shaped by the agent.
 func TestLinkSubmodulesRefusesSymlinkedModuleDir(t *testing.T) {
