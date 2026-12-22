@@ -23,7 +23,7 @@ record evidence against the exact revision.
 ```sh
 GO111MODULE=on go build -tags testhooks -o OUT/ ./cmd/workspaced ./cmd/workspace   # OUT outside the checkout; test build for integration_test.py
 GO111MODULE=on go build -o OUT/ ./cmd/workspaced ./cmd/workspace                  # release builds (no hooks)
-GO111MODULE=on go test -count=1 ./...                                             # unit tests (internal/engine)
+GO111MODULE=on go test -count=1 ./cmd/... ./internal/...                          # unit tests (internal/engine); the packages under tests/ are recorders, run by their own scripts
 python3 integration_test.py OUT/workspaced                                        # every scenario; the ones that mount or suspend a filesystem need passwordless sudo
 python3 integration_test.py OUT/workspaced -k NAME                                # one scenario
 python3 integration_test.py OUT/workspaced -k engine_has_no_project_identifiers   # deny-list over engine sources and documents
@@ -34,7 +34,11 @@ deploy/negative-controls.py MUTDIR [NAME...]        # one mutant per protection;
 `tests/scratch_paths.py` prints the host paths the suites use (`$OVERLAYFS_PIPELINE_SCRATCH`, else
 `CHECKOUT/.scratch`). The folder scenarios need the fuse-overlayfs fork (`deploy/build-fuse-overlayfs.sh
 SCRATCH/fuse-build`; `tests/fuse_overlayfs_regress.py` must pass 24/24) and the legacy fixture
-`tests/legacy_wt.py`. Every safety mechanism needs a negative control: remove the mechanism and show the
+`tests/legacy_wt.py`. A full run of `integration_test.py` also needs: the fork at `OUT/bin/fuse-overlayfs`
+(`compose_path_only` runs the binary of OUT itself); `user_allow_other` in `/etc/fuse.conf` (folder mounts use
+`allow_other`; without it the folder's unit exits 1); `FOLDER_FUSE` (the fork binary) and `FOLDER_BWRAP` (a directory
+with `_bwrap.so` and `libbwrap.so.0` from `third_party/bubblewrap`); the system users `overlayfs-pipeline-exp`
+(lingering) and `overlayfs-pipeline-exp-agent` (a member of the first one's group). Every safety mechanism needs a negative control: remove the mechanism and show the
 matching scenario fails.
 
 ## The two programs
@@ -344,8 +348,9 @@ whose snapshot is gone and nobody holds.
 
 ## Deploying
 
-What the installing host needs: cmake, ninja, pkg-config, a C++23 compiler (GCC 14 suffices) and the development
-files of libcap, libyaml and zlib, for the invoking user's builds of the two forks; and, when PREFIX is root's,
+What the installing host needs: the forks' build tools (`install.sh` looks for them first and names a missing one),
+pkg-config, a C++23 compiler (GCC 14 suffices) and the development files of libcap, libyaml and zlib, for the
+invoking user's builds of the two forks; and, when PREFIX is root's,
 a Go toolchain at `/usr/bin/go` (root's PATH there is `/usr/bin:/bin`, so `/usr/local/bin/go` is not found).
 `provision.sh` needs `setquota` and a store filesystem mounted with `usrquota`. `/dev/shm` has it only when the
 kernel is built with `CONFIG_TMPFS_QUOTA`, which Debian 13's is not: there give `-s STORE` on another

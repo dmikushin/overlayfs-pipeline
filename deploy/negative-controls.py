@@ -9,7 +9,7 @@ later with the same text can neither be left unguarded nor silently take the
 mutant's place),
 built, and run with integration_test.py -k on the named scenarios. A control
 holds when at least one of its scenarios FAILS at its own assertions. Mutants
-run in parallel. A mutated tree that does not compile proves nothing: the
+run in parallel (--jobs N at once, default all). A mutated tree that does not compile proves nothing: the
 mutant is ERROR with the compiler's first lines, never HOLDS or NOT SHOWN, and
 the run continues with the other mutants. The Go unit tests (go:TestName) run
 from a test binary compiled before any scenario, so a compile (or vet) failure
@@ -88,8 +88,8 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
-    'streams_read_under_lock': ('git_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
-                                '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
+    'streams_read_under_lock': ('git_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tdefer modules.Close()\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+                                '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tdefer modules.Close()\n\t}',
                                 ['review_s4_slow_modules_stream']),
     'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
     'seed_not_leased': ('git_source.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
@@ -113,7 +113,7 @@ MUTANTS = {
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		return\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     # R7 restart policy (owner's ruling 2026-12-08).
     'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
-    'rpx_up_waits': ('project.go', "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, 0, \"project \"+name)", "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, cfg.lockWait(), \"project \"+name)", ['review_r7_up_exclusive']),
+    'rpx_up_waits': ('project.go', '\treturn upLockWithin(cfg, name, what, 0)\n', '\treturn upLockWithin(cfg, name, what, cfg.lockWait())\n', ['review_r7_up_exclusive']),
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
@@ -134,7 +134,7 @@ MUTANTS = {
     'te_git_inline': ('modules.go', '\t\t\t\tgit := exec.Command("git", args...)\n\t\t\t\tgit.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions\n\t\t\t\tif out, err := git.CombinedOutput(); err != nil {', '\t\t\t\tif out, err := exec.Command("git", args...).CombinedOutput(); err != nil {', ['go:TestSpawnsLeadSessions']),
     'te_session_helper_no_setsid': ('ops.go', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{}', ['go:TestSpawnsLeadSessions']),
     'te_gate_attr_not_copied': ('main.go', '\tgated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}', '\tgated.Dir, gated.ExtraFiles = cmd.Dir, []*os.File{gateR}', ['go:TestSpawnsLeadSessions']),
-    'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
+    'readonly_no_plugin_deadline': ('main.go', '\tprobeCtx, cancel := context.WithTimeout(context.Background(), cfg.readonlyPluginTimeout())\n', '\tprobeCtx, cancel := context.WithCancel(context.Background())\n', ['review_readonly_plugin_hang']),
     'readonly_timeout_not_configurable': ('config.go', '\treturn time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second\n', '\treturn 10 * time.Second\n', ['review_readonly_plugin_hang']),
     # Review G-2: hung filesystem calls are bounded and coalesced per operation.
     # slice-hygiene3 review H11: the fsguard of a read-only command is the fs-read helper's timeout (fsread.go).
@@ -510,6 +510,8 @@ def main():
                                              'scenario guarding it fails. Without NAME every mutant runs.')
     ap.add_argument('workdir', type=Path, nargs='?', help='each mutant is unpacked into WORKDIR/<name> and built there')
     ap.add_argument('names', nargs='*', metavar='NAME', help='mutants to run (default: all, see --list)')
+    ap.add_argument('--jobs', type=int, metavar='N',
+                    help='mutants to run at once (default: all of them, which needs a large host)')
     ap.add_argument('--list', action='store_true', help='list the mutant names and their scenarios, run nothing')
     ap.add_argument('--selftest', action='store_true',
                     help='on a temporary WORKDIR, prove a mutant whose tree does not compile is ERROR, then exit')
@@ -520,6 +522,8 @@ def main():
         return 0
     if args.selftest:
         return selftest()
+    if args.jobs is not None and args.jobs < 1:
+        ap.error('--jobs must be at least 1')
     if args.workdir is None:
         ap.error('WORKDIR is required (each mutant is unpacked into WORKDIR/<name> and built there)')
     unknown = [n for n in args.names if n not in MUTANTS]
@@ -530,7 +534,7 @@ def main():
     src = Path(__file__).resolve().parent.parent
     work.mkdir(parents=True, exist_ok=True)
     names = [n for n in names if n != NOOP_CONTROL]
-    with concurrent.futures.ThreadPoolExecutor(len(names) + 1) as pool:
+    with concurrent.futures.ThreadPoolExecutor(args.jobs or len(names) + 1) as pool:
         results = list(pool.map(lambda n: run(n, work, src, None), [NOOP_CONTROL] + names))
     (_, noop_verdict, noop_detail), results = results[0], results[1:]
     for name, verdict, detail in results:

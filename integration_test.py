@@ -926,12 +926,14 @@ def install_ships_fork_fuse(tmp):
         # The calling user's cmake and ninja, as install.sh documents (PATH): the harness runs with a bare PATH
         # (ienv), so the system's tools are named here.
         r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True, env=ienv)
-        if r.returncode != 0:
-            # The release needs the submodules' toolchains (cmake, ninja); a host without them cannot
-            # build it, and the scenario says what was not shown instead of failing on the environment.
-            print(f'SKIP: install_ships_fork_fuse: install.sh of this tree did not build a release here: '
-                  f'{[l for l in r.stderr.splitlines() if l.startswith("install:")][-1:]}', flush=True)
+        missing = [tool for tool in ('cmake', 'ninja') if not shutil.which(tool, path=ienv['PATH'])]
+        if r.returncode != 0 and missing:
+            # The release needs the submodules' build tools; a host without them cannot build it, and the
+            # scenario says what was not shown instead of failing on the environment. With the tools there,
+            # a failed build is a failure: a SKIP here once hid that the fork did not compile at all.
+            print(f'SKIP: install_ships_fork_fuse: no {" and ".join(missing)} on {ienv["PATH"]}, no release was built', flush=True)
             return
+        assert r.returncode == 0, (r.returncode, [l for l in r.stderr.splitlines() if l.startswith('install:')][-1:], r.stdout[-1500:])
         # The last line: install.sh's build prints to stdout too (cmake, ninja).
         release = Path(r.stdout.splitlines()[-1].strip()).parent
         fuse = release / 'bin' / 'fuse-overlayfs'
@@ -1708,10 +1710,13 @@ def engine_has_no_project_identifiers(tmp):
 # cmd/ holds the two main packages, each a few lines); a *.go file anywhere
 # else (the root included) is a layout violation.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'deploy', 'internal', 'skills', 'tests', 'third_party'}
+                'cpp', 'deploy', 'internal', 'skills', 'tests', 'third_party'}
 GO_PACKAGE_DIR = 'internal/engine'  # the only directory allowed to hold Go library sources
 # The two programs are each one file that calls the engine: they hold no logic to drift.
 GO_MAIN_SOURCES = ('cmd/workspaced/main.go', 'cmd/workspace/main.go')
+# The C++ port is compared with the Go engine by recorders and probes written in Go. They are test material: only the
+# two test directories may hold them, and no program of a release is built from them (install.sh builds GO_MAIN_SOURCES).
+GO_TEST_DIRS = ('tests/', 'cpp/tests/')
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -1728,7 +1733,7 @@ def layout_problems(here):
         if top not in ROOT_ENTRIES:
             problems.append(f'unexpected root entry {top}')
     for n in present:
-        if not n.endswith('.go') or n.startswith(GO_PACKAGE_DIR + '/') or n in GO_MAIN_SOURCES:
+        if not n.endswith('.go') or n.startswith((GO_PACKAGE_DIR + '/', *GO_TEST_DIRS)) or n in GO_MAIN_SOURCES:
             continue
         problems.append(f'Go source outside {GO_PACKAGE_DIR}/ (or {", ".join(GO_MAIN_SOURCES)}): {n}')
     for n in tracked:
@@ -1775,6 +1780,8 @@ def repo_layout(tmp):
     (clone / 'internal' / 'helper').mkdir()
     (clone / 'internal' / 'helper' / 'x.go').write_text('package helper\n')
     cases.append(('Go source in another internal subdirectory', 'internal/helper/x.go'))
+    (clone / 'cpp' / 'core' / 'x.go').write_text('package core\n')
+    cases.append(('Go source in the C++ port outside its tests', 'cpp/core/x.go'))
     (clone / 'review').mkdir()
     (clone / 'review' / 'r.md').write_text('review\n')
     git('add', '-f', 'review/r.md')
@@ -2532,13 +2539,13 @@ def review_readonly_plugin_hang(tmp):
                         c2.kill()
                         c2.wait()
                 raise AssertionError(f'{argv} blocked on a hung plugin beyond 20 s')
-            assert c.returncode != 0 and 'plugin unresponsive: Walk timed out after 3 s' in err, (argv, c.returncode, err[-300:])
+            assert c.returncode != 0 and 'plugin unresponsive: Stat timed out after 3 s' in err, (argv, c.returncode, err[-300:])
         took = time.monotonic() - t0
         # readonly_plugin_timeout=3 is the bound; the window is relative to
         # it, not absolute (host load can stretch any wall-clock number).
         assert 3 <= took < 3 * 3, took
     good(f.d.client('status', timeout=10))
-    print(f'PASS: status, list and ps end in {took:.1f} s naming the hung plugin Walk; logs and config answer', flush=True)
+    print(f'PASS: status, list and ps end in {took:.1f} s naming the hung plugin Stat; logs and config answer', flush=True)
     f.d.stop()
 
 
@@ -2899,6 +2906,7 @@ def review_r4_stale_git_locks(tmp):
     f = project_fixture(tmp, maintenance_every=1000, reap_interval=1)
     repo = f.projects / 'p.git'
     tip = f.git(repo, 'rev-parse', 'refs/heads/published')
+    f.d.stop()  # its round (every second here) could remove the stale lock before update-ref below meets it
     (repo / 'refs' / 'r4test').mkdir()
     stale, fresh = repo / 'refs' / 'r4test' / 'x.lock', repo / 'refs' / 'r4test' / 'y.lock'
     stale.write_text('')
@@ -3742,7 +3750,7 @@ def auditbound_dstate_selftest(tmp):
         assert wait_for_socket(work / 'sock' / 's.sock', 5), 'serve did not bind'
         r = subprocess.run([engine, 'status', '-config', c], capture_output=True, text=True, env=base_env)
         check('warm', r.returncode == 0, f'status before the suspend exit={r.returncode}')
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(mnt)], check=True)
         uncache(mnt / 'state')
         (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
         sudo('dmsetup', 'suspend', dev)
@@ -3787,7 +3795,7 @@ def auditbound_dstate_selftest(tmp):
             time.sleep(0.1)
         r = subprocess.run([user, 'status'], capture_output=True, text=True, env=through)
         check('daemon-warm', r.returncode == 0, f'status through the daemon before the suspend (rc={r.returncode})')
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(mnt)], check=True)
         uncache(mnt / 'state')
         uncache(mnt / 'projects')
         (mnt / 'state' / 'format_version').read_text()  # cached: the hang is in status's own groups
@@ -3851,7 +3859,7 @@ def auditbound_dstate_selftest(tmp):
         check('audit-warm', r.returncode == 0, f'status through the audit daemon before the suspend exit={r.returncode}')
         check('audit-counter-zero', 'audit_records_dropped=0' in r.stdout,
               'status shows audit_records_dropped=0 before the suspend: ' + next((l for l in r.stdout.splitlines() if l.startswith('audit_records_dropped')), ''))
-        subprocess.run(['sync'], check=True)
+        subprocess.run(['sync', '-f', str(lmnt)], check=True)
         uncache(lmnt)
         uncache(a)
         sudo('dmsetup', 'suspend', ldev)

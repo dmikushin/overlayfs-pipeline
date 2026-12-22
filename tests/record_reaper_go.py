@@ -114,7 +114,7 @@ def main() -> int:
     build_env = os.environ | {"GO111MODULE": "on"}
     subprocess.run(["go", "build", "-o", str(binary), "./cmd/workspaced"], cwd=repo, env=build_env, check=True)
     subprocess.run(["go", "build", "-o", str(client), "./cmd/workspace"], cwd=repo, env=build_env, check=True)
-    subprocess.run(["go", "build", "-o", str(helper), "./tests/reaper_inject.go"], cwd=repo, env=build_env, check=True)
+    subprocess.run(["go", "build", "-o", str(helper), "./tests/reaper_inject"], cwd=repo, env=build_env, check=True)
     inject(helper, out / "root", "add", START)
     with (out / "daemon.stderr").open("w") as stderr:
         proc = subprocess.Popen([str(binary), "daemon", "-config", str(config_path)], cwd=repo,

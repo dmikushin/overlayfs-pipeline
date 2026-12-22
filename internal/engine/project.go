@@ -1110,6 +1110,10 @@ func upLockWithin(cfg *Config, name, what string, wait time.Duration) (*heldUpLo
 	return &heldUpLock{file: file, marker: marker}, nil
 }
 
+// shellQuote quotes s as one word of a POSIX shell command (git runs an
+// --upload-pack value through sh).
+func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
 // candidateStreams resolves REV in the caller's repository and prepares its
 // objects as a thin pack against the project's published line, and its
 // submodule packs (folder -op create -base sends them).
@@ -1138,7 +1142,12 @@ func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, 
 	// writing FETCH_HEAD: several folder creates (or any other fetch) in one
 	// repository must not read each other's FETCH_HEAD (measured: a
 	// concurrent fetch made rev-parse FETCH_HEAD fail, exit 128).
-	listed, err := gitOutput("", "-c", "safe.directory="+info["repo"], "ls-remote", info["repo"], info["ref"])
+	// The repository is read by the upload-pack that git starts for a local
+	// path, and git clears `-c` settings from that child's environment: the
+	// exception has to be on the child's own command line (git 2.47.3 refuses
+	// "dubious ownership" with safe.directory only on the parent's).
+	uploadPack := "--upload-pack=git -c " + shellQuote("safe.directory="+info["repo"]) + " upload-pack"
+	listed, err := gitOutput("", "ls-remote", uploadPack, info["repo"], info["ref"])
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -1146,7 +1155,7 @@ func candidateStreams(ctx context.Context, name, rev string) (string, *os.File, 
 	if !oidPattern.MatchString(tip) {
 		return "", nil, nil, fmt.Errorf("client: the canonical repository has no %s (ls-remote printed %q)", info["ref"], listed)
 	}
-	if _, err := gitOutput("", "-c", "safe.directory="+info["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
+	if _, err := gitOutput("", "fetch", uploadPack, "-q", "--no-tags", "--no-write-fetch-head", info["repo"], info["ref"]); err != nil {
 		return "", nil, nil, err
 	}
 	exclude := "^" + tip
