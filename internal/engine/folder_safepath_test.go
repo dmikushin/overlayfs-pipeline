@@ -176,8 +176,10 @@ func TestSanitizeKeepsRightFiles(t *testing.T) {
 		}
 		must(t, os.Chmod(path, 0666))
 		must(t, sanitizeFolderRepo(repo, "/hooks"))
-		if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
-			t.Errorf("%s keeps mode %v (%v)", rel, st.Mode(), err)
+		st, err := os.Stat(path)
+		must(t, err)
+		if st.Mode().Perm() != 0600 {
+			t.Errorf("%s keeps mode %v", rel, st.Mode())
 		}
 	}
 }
