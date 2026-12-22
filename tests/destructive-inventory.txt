@@ -211,5 +211,23 @@ overlay_base.go:reclaimOverlayBase	unlink	idempotent:gc.go:sweep (sweep -apply c
 # passes on a testhooks build (workspaced and workspace side by side) at this commit. Rows outside those families
 # were not re-read line by line; this signature claims the derivation, the guards and the changed rows, no more.
 # signed-by: Dario agent (independent reviewer SIGN2, subagent of a94bc19d64b2d82c2) 2026-12-11 37be091
-snapstore.go:discardSnapshotDir	rmtree	idempotent:snapstore.go:recoverTxnLocked (under withLock; deletes snapshots/<id> only when txn.id names it, and only then may txn be cleared. An unexplained directory is not deleted. Also chmods work/work before RemoveAll)
+snapstore.go:discardSnapshotDir	rmtree	idempotent:snapstore_txn.go:recoverTxnLocked (under withLock; deletes snapshots/<id> only when txn.id names it, and only then may txn be cleared. An unexplained directory is not deleted. Also chmods work/work before RemoveAll)
 snapstore.go:saveMeta	overwrite	idempotent:ops.go:writeAtomic (metadata.db is the only transaction record, replaced by rename after fsync: a kill leaves the previous document or the new one. A directory the document does not name, and that is not txn.id, is refused by lostMetadata with no rewrite and no deletion. recoverTxnLocked, under metadata.lock, deletes a directory only when txn names that id, and clears txn only after that delete succeeds. next is never lowered, so the id is not reused)
+reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject.go, a standalone helper built and run only by tests/record_reaper_go.py; it rewrites metadata.db of the recorder's own disposable store under --out, never a service's; the recorder removes the whole --out directory at the start of every run, so a kill inside the truncating os.WriteFile is cleared by the next recording; not linked into workspaced or workspace)
+# Signed by the SIGN125 review (2026-12-22, main 3b90e18a + this branch). Before it the gate was red at 3b90e18a: the
+# scan reads every *.go outside *_test.go, tests/ included, and reaper_inject.go:save (da373cd9) had no row. This
+# branch adds that row and corrects the pass of snapstore.go:discardSnapshotDir (recoverTxnLocked is in
+# snapstore_txn.go); the signer wrote both edits, so nobody else has reviewed those two.
+# Now 128 rows for 128 derived functions, missing=0 stale=0 kinds=0: 26 journal, 3 journal:, 99 idempotent:, 0 none:
+# (these counts replace the 172/58/114 of the header). Every bare journal row's site is in `workspaced journal-points`
+# (61 points, 17 families); every function, Test... and kill scenario a guard names exists; the 34 named Go tests pass.
+# Read against the code: the 12 rows new since SIGN2 (upLockWithin, the two of workspace_overlay.go, the seven of
+# overlay_base.go, the two of snapstore.go), the new row, and the 23 functions with a row whose body changed between
+# 37be091 and 3b90e18a. The other rows were not re-read.
+# Run in a Debian 13 VM: r4_destructive_inventory, r4_journal_points_exported and all 16 kill scenarios of
+# KILL_DRIVERS pass. No kill point lies inside publishOverlayArchive, stageOverlayArchive, reapOverlayStages,
+# reclaimOverlayBase or discardSnapshotDir: their guards rest on reading and the tests they name.
+# Not covered by the derivation, so not by this signature: unix.Unlinkat/Renameat/Rmdir calls (folder_gitview.go,
+# folder_overlay.go, folder_safepath.go, jobcgroup.go), Remove calls whose context is not named ctx (publication.go:
+# close and runBuild remove snapshots, their rows say only unlink), and the C++ port.
+# signed-by: Dario agent (reviewer SIGN125, subagent of a94bc19d64b2d82c2) 2026-12-22 3b90e18a
