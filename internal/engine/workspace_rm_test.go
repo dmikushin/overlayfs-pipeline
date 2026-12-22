@@ -99,6 +99,44 @@ func TestWorkspaceRmRefusesRetainedChanges(t *testing.T) {
 	}
 }
 
+// TestWorkspaceRmOfAnOverlayFolderGoesByItsChanges: an overlay folder has no
+// shadow; the service's reading of its upper decides.
+func TestWorkspaceRmOfAnOverlayFolderGoesByItsChanges(t *testing.T) {
+	for _, c := range []struct{ name, changes, want string }{
+		{"clean", `{"clean":true}`, ""},
+		{"file", `{"clean":false,"paths":["w.txt"]}`, "w.txt"},
+		{"whiteout", `{"clean":false,"paths":["o.txt (deleted)"]}`, "o.txt (deleted)"},
+		{"unreadable", `{"clean":false,"error":"its upper /u is gone"}`, "cannot be read: its upper /u is gone"},
+		{"an older service", ``, "cannot be proven clean"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newWorkspaceFixture(t)
+			f.setenv()
+			folder := rmRecord(t, "c1")
+			rmUnit(t, f, workspaceUnit("c1"), "inactive")
+			stub := &daemonStub{}
+			stub.start(t)
+			reply := rmFolders(folder, "null", false)
+			if c.changes != "" {
+				reply = strings.Replace(reply, `"shadow":null`, `"shadow":null,"changes":`+c.changes, 1)
+			}
+			stub.want([]string{"-op", "ls"}, reply)
+			stub.want([]string{"-op", "release"}, `{"id":"x"}`)
+			_, err := captureStdout(func() error { return workspaceRm(context.Background(), "c1", false) })
+			released := strings.Contains(strings.Join(stub.calls(), "\n"), "-op release")
+			if c.want == "" {
+				if err != nil || !released {
+					t.Fatalf("rm of a clean overlay folder: %v, released=%v", err, released)
+				}
+				return
+			}
+			if err == nil || released || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "--discard") {
+				t.Fatalf("rm: %v, released=%v, want a refusal with %q", err, released, c.want)
+			}
+		})
+	}
+}
+
 func TestWorkspaceRmDiscardRemoves(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	f.setenv()

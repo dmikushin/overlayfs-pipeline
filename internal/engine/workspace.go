@@ -474,6 +474,9 @@ type workspaceFolderView struct {
 	// service's own record of whether the upper holds work. `rm` refuses to
 	// delete a folder this does not prove clean.
 	Shadow *workspaceFolderShadow `json:"shadow"`
+	// Changes is an overlay folder's work, read from its upper at this request;
+	// nil for a git folder.
+	Changes *overlayChanges `json:"changes"`
 }
 
 // workspaceFolderShadow is what `rm` reads of the shadow: whether the index

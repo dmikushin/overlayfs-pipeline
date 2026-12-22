@@ -44,12 +44,18 @@ options:
   - ro-bind: [/usr, /usr]
   - symlink: [usr/bin, /bin]
   - symlink: [usr/lib, /lib]
-  - symlink: [usr/lib, /lib64]
+  - symlink: [{lib64}, /lib64]
   - proc: [/proc]
   - dev: [/dev]
   - setenv: [WHO, {who}]
 command: [/usr/bin/sh, -c, '{script}']
 """
+
+# The options of a container without its gits, with the host's own links into /usr: Debian's /lib64 is
+# usr/lib64 (the ELF interpreter), Arch's is usr/lib.
+NATIVE = ("options:\n  - ro-bind: [/usr, /usr]\n" +
+          "".join("  - symlink: [%s, %s]\n" % (os.readlink(d), d) for d in ("/bin", "/lib", "/lib64")) +
+          "  - proc: [/proc]\n  - dev: [/dev]\n")
 
 FIRST = ('echo container-$WHO-started && test "$(cat /a/a.txt)" = A0 && test "$(cat /b/b.txt)" = B0 && '
          'echo $WHO > /a/who && echo $WHO > /b/who && mkdir -p /a/mine-$WHO && echo x > /a/mine-$WHO/f && '
@@ -98,12 +104,12 @@ done
 
     def write_container(self, name, who, script, extra=""):
         path = os.path.join(self.home, name + ".yml")
-        self.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=CONTAINER.format(who=who, script=script) + extra)
+        self.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=CONTAINER.format(who=who, script=script, lib64=os.readlink("/lib64")) + extra)
         return path
 
     def teardown(self, quiet=False):
         if hasattr(self, "agent_xdg"):
-            for name in ("c1", "c2", "c3", "c4", "o1"):
+            for name in ("c1", "c2", "c3", "c4", "o1", "o2", "o3", "o4"):
                 self.ws("down", name, check_rc=False)
         super().teardown(quiet)
 
@@ -114,7 +120,7 @@ def write_document(e, name, who, script, extra=""):
     first scenario uses.)"""
     text = ("gits:\n  - name: vola\n    target: /a\n" + extra +
             "options:\n  - ro-bind: [/usr, /usr]\n  - symlink: [usr/bin, /bin]\n  - symlink: [usr/lib, /lib]\n"
-            "  - symlink: [usr/lib, /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
+            "  - symlink: [" + os.readlink("/lib64") + ", /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
             "command: [/usr/bin/sh, -c, '" + script + "']\n")
     path = os.path.join(e.home, name + ".yml")
     e.as_agent("sh", "-c", 'cat > "$1"', "sh", path, inp=text)
@@ -348,7 +354,7 @@ def overlay_document(name, who, script, extra=""):
     single-key mappings."""
     return ("gits:\n  - name: vola\n    target: /a\n" + extra +
             "options:\n  - ro-bind: [/usr, /usr]\n  - symlink: [usr/bin, /bin]\n  - symlink: [usr/lib, /lib]\n"
-            "  - symlink: [usr/lib, /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
+            "  - symlink: [" + os.readlink("/lib64") + ", /lib64]\n  - proc: [/proc]\n  - dev: [/dev]\n  - setenv: [WHO, " + who + "]\n"
             "command: [/usr/bin/sh, -c, '" + script + "']\n")
 
 
@@ -430,6 +436,55 @@ def overlay_scenario(e):
     r = e.ws("overlay", "rm", "ovl1", check_rc=False)
     check("overlay_rm_refused_while_referenced", r.returncode != 0 and "container o1" in r.stderr, r.stderr[-400:])
     e.ws("down", "o1", check_rc=False)
+
+    # The rm guard reads the folder's upper as it is now. o1 wrote a file; the git folder's own
+    # shadow refuses too, so the overlay's folder is named with its file.
+    r = e.ws("rm", "o1", check_rc=False)
+    check("overlay_rm_guard_names_the_written_file", r.returncode != 0 and "folder %s: changes in its upper: who" % fid in r.stderr and
+          e.cat(mnt + "/who") == "o-o1", r.stderr[-500:])
+    # Containers on the overlay alone: a deletion is work, a look is not, a write undone is not.
+    only = "overlays:\n  - name: ovl1\n    target: /o\n" + NATIVE
+    for name, script, want in (("o2", "rm /o/sub/s.txt", "sub/s.txt (deleted)"),
+                               ("o3", "cat /o/o.txt; echo x > /o/sub/t && rm /o/sub/t", ""),
+                               ("o4", "head -c 3000000 /dev/zero > /o/big", "big")):
+        path = os.path.join(e.home, name + ".yml")
+        e.as_agent("sh", "-c", 'cat > "$1"', "sh", path,
+                   inp=only + "command: [/usr/bin/sh, -c, '" + script + " && exec sleep infinity']\n")
+        u = e.ws("up", "-f", path, "--name", name, check_rc=False)
+        x = json.loads(e.as_agent("cat", os.path.join(e.home, ".local/state/overlayfs-pipeline/workspaces/%s.json" % name)).stdout)["attachments"][0]["folder"]
+        done = {}
+        for _ in range(100):  # the container's command has run
+            done = e.folders().get(x) or {}
+            if want in (done.get("changes") or {}).get("paths", [""]) and (want or name in e.ws("ps", check_rc=False).stdout):
+                break
+            time.sleep(0.1)
+        if not want:
+            time.sleep(1)
+        e.ws("down", name, check_rc=False)
+        if name == "o4":
+            # Its snapshot cannot be taken: the disk of the snapshots is full.
+            private = json.loads(e.as_svc(e.service_bs, "folder", "-config", e.config, "-op", "tick", "-id", x, "-json").stdout)["folders"][0]["snapshot"]
+            private = os.path.dirname(os.path.dirname(private))
+            e.root("rm", "-rf", os.path.join(private, x))
+            e.as_agent("sh", "-c", 'echo more > "$1/more"', "sh", done["mount"])
+            fa.small_disk(e, private)
+            e.root("sh", "-c", 'head -c 2000000 /dev/zero > "$1/filler" 2>/dev/null; true', "sh", private)
+            e.as_svc(e.service_bs, "folder", "-config", e.config, "-op", "tick", "-id", x, check_rc=False)
+            done = e.folders().get(x) or {}
+        r = e.ws("rm", name, check_rc=False)
+        there = x in e.folders()
+        detail = "up=%d changes=%r rc=%d there=%s err=%r" % (u.returncode, done.get("changes"), r.returncode, there, r.stderr[-400:])
+        if want:
+            check("overlay_rm_guard_%s" % name, u.returncode == 0 and r.returncode != 0 and there and want in r.stderr, detail)
+            r = e.ws("rm", "--discard", name, check_rc=False)
+            check("overlay_rm_discard_%s" % name, r.returncode == 0 and x not in e.folders() and
+                  (name != "o4" or "free (min_free_bytes" in str(done.get("snapshot_error"))),
+                  "rc=%d snapshot_error=%r err=%r" % (r.returncode, done.get("snapshot_error"), r.stderr[-400:]))
+            if name == "o4":
+                e.root("umount", private)
+        else:
+            check("overlay_rm_guard_accepts_a_clean_folder", u.returncode == 0 and r.returncode == 0 and not there, detail)
+
     r = e.ws("rm", "--discard", "o1", check_rc=False)
     if r.returncode != 0:
         check("overlay_rm_after_container_removed", False, "rm --discard o1: %r" % r.stderr[-300:])
@@ -479,6 +534,8 @@ def main():
     a.add_argument("--bwrap", required=True)
     a.add_argument("--root", default="/dev/shm/ws-acc-%d" % os.getpid())  # per run, never shared
     a.add_argument("--keep", action="store_true")
+    # Half a folder's default cap, which the daemon books against memory: a host with 8 GiB needs less.
+    a.add_argument("--worktree-reservation", type=int, default=256 << 20)
     a.add_argument("--cap", default="67108864")
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--redis-server", help="redis-server or valkey-server for the shared cache demo")

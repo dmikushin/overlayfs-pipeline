@@ -1,12 +1,10 @@
 package engine
 
-// O2's four behaviours, one test each: the trash classifier of a folder that
-// has no repository (the git_dir hole), the stamp of such a folder, the tick
-// that must not send it to the git kind's restore, and the agent's git-only
-// requests. Each fails on the parent of this commit.
+// O2's behaviours, one test each: the trash classifier of a folder that has no
+// repository (the git_dir hole), the stamp of such a folder, what a lost one is
+// restored from (O4), and the agent's git-only requests.
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,37 +101,23 @@ func TestOverlayFolderStampIsItsUpper(t *testing.T) {
 	}
 }
 
-// TestTickOfAnOverlayFolderIsNeitherRestoredNorLost: an overlay folder whose
-// store went must not be handed to the git kind's restore (which would rebuild
-// it from a shadow it does not have and could mark it lost). O2 keeps the
-// record as it is and says the restore waits for O4.
-func TestTickOfAnOverlayFolderIsNeitherRestoredNorLost(t *testing.T) {
-	cfg := overlayTestConfig(t)
-	r := &folderRecord{ID: "o", Project: "p", Kind: "overlay", Store: filepath.Join(cfg.Root, "folders", "o"),
-		Generation: "p.1.dir-1", Lowers: []string{filepath.Join(cfg.Root, "versions", "p", "1")}, Views: 1, View: "folder-o-1"}
-	if err := os.MkdirAll(r.Lowers[0], 0700); err != nil {
-		t.Fatal(err)
+// TestOverlayFolderWithoutAUsableSnapshotSaysWhy: an overlay folder whose store
+// went before its first snapshot, or whose snapshot went too, is marked lost
+// with that reason. The tick around it stops units of the service's manager:
+// folder_acceptance.py --only overlaydur.
+func TestOverlayFolderWithoutAUsableSnapshotSaysWhy(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "7")
+	for _, c := range []struct {
+		snapshot *overlaySnapshot
+		want     string
+	}{{nil, "no snapshot"}, {&overlaySnapshot{Dir: gone}, gone}} {
+		if dir, why := usableSnapshot(&folderRecord{Snapshot: c.snapshot}); dir != "" || !strings.Contains(why, c.want) {
+			t.Errorf("usableSnapshot(%+v) = %q, %q", c.snapshot, dir, why)
+		}
 	}
-	if err := saveFolder(cfg, r); err != nil {
-		t.Fatal(err)
-	}
-	entry, err := folderTickOne(context.Background(), cfg, "o")
-	if err != nil {
-		t.Fatalf("tick of an overlay folder: %v", err)
-	}
-	if _, ok := entry["restored"]; ok {
-		t.Fatalf("an overlay folder was restored onto something: %v", entry)
-	}
-	if _, ok := entry["lost"]; ok {
-		t.Fatalf("an overlay folder was declared lost: %v", entry)
-	}
-	after, err := loadFolder(cfg, "o")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.Lost != nil || after.Restored != nil || after.Generation != r.Generation || after.Git != nil {
-		t.Fatalf("the tick changed the record: lost=%+v restored=%+v generation=%q git=%+v, want it as it was",
-			after.Lost, after.Restored, after.Generation, after.Git)
+	here := &overlaySnapshot{Dir: t.TempDir()}
+	if dir, why := usableSnapshot(&folderRecord{Snapshot: here}); dir != here.Dir || why != "" {
+		t.Errorf("usableSnapshot of one that is there = %q, %q", dir, why)
 	}
 }
 

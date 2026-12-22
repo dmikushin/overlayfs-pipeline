@@ -60,8 +60,8 @@ An *overlay* base is any directory rather than a Git checkout: `workspace overla
 (a quiescent tree, not a live upper) into the service, `workspace overlay ls` lists the bases and `workspace
 overlay rm NAME` removes one, refusing while a container attaches it. A container attaches it with `overlays:`
 in place of or beside `gits:`, the same way and with the same private writes. A folder is pinned to the base's
-version at `up` (`NAME.<epoch>.dir-<N>`), and that upper is volatile until #116: a store loss takes the changes
-made in the folder, so copy what matters outside it.
+version at `up` (`NAME.<epoch>.dir-<N>`), and its changes are snapshotted at most a minute after they are made: a
+store loss brings the folder back as of its last snapshot.
 
 Overlay archives share a service-wide budget of 32 GiB of logical tar bytes and 4096 slots for base
 archive directories and tar files. Each upload reserves its full declared length and two slots until

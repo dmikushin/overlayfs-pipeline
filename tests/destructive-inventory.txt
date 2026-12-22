@@ -231,3 +231,9 @@ reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject.go, a 
 # folder_overlay.go, folder_safepath.go, jobcgroup.go), Remove calls whose context is not named ctx (publication.go:
 # close and runBuild remove snapshots, their rows say only unlink), and the C++ port.
 # signed-by: Dario agent (reviewer SIGN125, subagent of a94bc19d64b2d82c2) 2026-12-22 3b90e18a
+# Slice SNAPDUR (task #116, ruling R24, UNSIGNED: no signature above covers these rows) added the three rows of
+# overlay_snapshot.go. The bodies of folder_shadow.go:removeFolder and folder.go:folderRemove changed with it (both call
+# removeTree now); their rows did not.
+overlay_snapshot.go:removeTree	rmtree	idempotent:overlay_snapshot.go:removeTree (its callers rerun it: removeFolder and folderRemove from <id>.remove, takeOverlaySnapshot's leftover by the next overlaySnapshotJob, overlayRestoreJob from <id>.restore; folder_acceptance --only overlaydur, kill points of folder-remove and folder-restore)
+overlay_snapshot.go:overlayRestoreLost	gc,unlink	journal
+overlay_snapshot.go:overlayRestoreJob	rename,rmtree	idempotent:folder_shadow.go:recoverRestore (reruns the job: <store>/upper.restore is removed and filled again, an upper in place is left; folder_acceptance --only overlaydur, kill points of folder-restore)
