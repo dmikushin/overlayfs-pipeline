@@ -604,7 +604,9 @@ func dial(cfg *Config) (Snapshotter, func(), error) {
 	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.readonlyPluginTimeout())
 	defer cancel()
 	if err := probeSnapshotter(probeCtx, cfg.Socket); err != nil {
-		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+		// The connection carries the context's own deadline, and either timer may
+		// fire first: the read's timeout is the same bound expiring.
+		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
 			return nil, nil, fmt.Errorf("plugin unresponsive: Stat timed out after %d s", int(cfg.readonlyPluginTimeout().Seconds()))
 		}
 		return nil, nil, fmt.Errorf("connect to plugin %s: %w", cfg.Socket, err)
