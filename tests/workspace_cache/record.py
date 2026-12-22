@@ -17,7 +17,7 @@ import tempfile
 
 CASES = [
     ("create-ok", ["cache", "create", "redis", "ROOT/s/c.sock"], {}, None, None, []),
-    ("create-dup", ["cache", "create", "redis", "ROOT/s/c.sock"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline/caches"), open(r + "/state/overlayfs-pipeline/caches/redis.json", "w").write("x")), None, []),
+    ("create-dup", ["cache", "create", "redis", "ROOT/s/c.sock"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline/caches"), write_file(r + "/state/overlayfs-pipeline/caches/redis.json", "x")), None, []),
     ("name-upper", ["cache", "create", "Redis", "ROOT/s/c.sock"], {}, None, None, []),
     ("name-digit-first", ["cache", "create", "1redis", "ROOT/s/c.sock"], {}, None, None, []),
     ("name-dash-first", ["cache", "create", "-r", "ROOT/s/c.sock"], {}, None, None, []),
@@ -30,7 +30,7 @@ CASES = [
     ("sock-plain", ["cache", "create", "r", "ROOT/s/plain"], {}, None, None, []),
     ("sock-dir", ["cache", "create", "r", "ROOT/s"], {}, None, None, []),
     ("sock-dangling", ["cache", "create", "r", "ROOT/s/dangling.sock"], {}, None, None, []),
-    ("sock-eacces", ["cache", "create", "r", "ROOT/s/locked/c.sock"], {}, lambda r: (os.makedirs(r + "/s/locked"), mksock(r + "/s/locked/c.sock"), os.chmod(r + "/s/locked", 0o600)), None, []),
+    ("sock-eacces", ["cache", "create", "r", "ROOT/s/locked/c.sock"], {}, lambda r: (make_dirs(r + "/s/locked"), mksock(r + "/s/locked/c.sock"), os.chmod(r + "/s/locked", 0o600)), None, []),
     ("sock-symlink", ["cache", "create", "r", "ROOT/s/link.sock"], {}, None, None, []),
     ("sock-relative", ["cache", "create", "r", "s/c.sock"], {}, None, None, []),
     ("sock-relative-dotdot", ["cache", "create", "r", "../s/./c.sock"], {}, None, "ROOT/state", []),
@@ -39,19 +39,19 @@ CASES = [
     ("ctl-env-link", ["cache", "create", "r", "ROOT/s/ctl-link.sock"], {"BUILD_SNAPSHOTTER_CONTROL": "ROOT/s/ctl.sock"}, None, None, []),
     ("ctl-env-hard", ["cache", "create", "r", "ROOT/s/ctl-hard.sock"], {"BUILD_SNAPSHOTTER_CONTROL": "ROOT/s/ctl.sock"}, None, None, []),
     ("ctl-env-rel", ["cache", "create", "r", "ROOT/s/ctl.sock"], {"BUILD_SNAPSHOTTER_CONTROL": "s/ctl-link.sock"}, None, None, []),
-    ("state-is-file", ["cache", "create", "r", "ROOT/s/c.sock"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline"), open(r + "/state/overlayfs-pipeline/caches", "w").close()), None, []),
+    ("state-is-file", ["cache", "create", "r", "ROOT/s/c.sock"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline"), write_file(r + "/state/overlayfs-pipeline/caches", "")), None, []),
     ("state-readonly", ["cache", "create", "r", "ROOT/s/c.sock"], {}, lambda r: os.chmod(r + "/state", 0o500), None, []),
-    ("cachesdir-readonly", ["cache", "create", "r", "ROOT/s/c.sock"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline/caches"), os.chmod(r + "/state/overlayfs-pipeline/caches", 0o500)), None, []),
+    ("cachesdir-readonly", ["cache", "create", "r", "ROOT/s/c.sock"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline/caches"), os.chmod(r + "/state/overlayfs-pipeline/caches", 0o500)), None, []),
     ("xdg-empty-home", ["cache", "create", "r", "ROOT/s/c.sock"], {"XDG_STATE_HOME": ""}, None, None, []),
     ("xdg-empty-nohome", ["cache", "create", "r", "ROOT/s/c.sock"], {"XDG_STATE_HOME": "", "HOME": None}, None, None, []),
     ("xdg-relative", ["cache", "create", "r", "ROOT/s/c.sock"], {"XDG_STATE_HOME": "rel"}, None, None, []),
-    ("rm-ok", ["cache", "rm", "redis"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline/caches"), open(r + "/state/overlayfs-pipeline/caches/redis.json", "w").write("{}")), None, []),
+    ("rm-ok", ["cache", "rm", "redis"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline/caches"), write_file(r + "/state/overlayfs-pipeline/caches/redis.json", "{}")), None, []),
     ("rm-missing", ["cache", "rm", "redis"], {}, None, None, []),
     ("rm-badname", ["cache", "rm", "Bad"], {}, None, None, []),
-    ("rm-traversal", ["cache", "rm", "../victim"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline/caches"), open(r + "/state/overlayfs-pipeline/victim.json", "w").write("v")), None, []),
-    ("rm-dir", ["cache", "rm", "d"], {}, lambda r: os.makedirs(r + "/state/overlayfs-pipeline/caches/d.json/x"), None, []),
-    ("rm-readonly", ["cache", "rm", "redis"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline/caches"), open(r + "/state/overlayfs-pipeline/caches/redis.json", "w").write("{}"), os.chmod(r + "/state/overlayfs-pipeline/caches", 0o500)), None, []),
-    ("rm-state-is-file", ["cache", "rm", "r"], {}, lambda r: (os.makedirs(r + "/state/overlayfs-pipeline"), open(r + "/state/overlayfs-pipeline/caches", "w").close()), None, []),
+    ("rm-traversal", ["cache", "rm", "../victim"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline/caches"), write_file(r + "/state/overlayfs-pipeline/victim.json", "v")), None, []),
+    ("rm-dir", ["cache", "rm", "d"], {}, lambda r: make_dirs(r + "/state/overlayfs-pipeline/caches/d.json/x"), None, []),
+    ("rm-readonly", ["cache", "rm", "redis"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline/caches"), write_file(r + "/state/overlayfs-pipeline/caches/redis.json", "{}"), os.chmod(r + "/state/overlayfs-pipeline/caches", 0o500)), None, []),
+    ("rm-state-is-file", ["cache", "rm", "r"], {}, lambda r: (make_dirs(r + "/state/overlayfs-pipeline"), write_file(r + "/state/overlayfs-pipeline/caches", "")), None, []),
     ("usage-cache", ["cache"], {}, None, None, []),
     ("usage-create0", ["cache", "create"], {}, None, None, []),
     ("usage-create1", ["cache", "create", "r"], {}, None, None, []),
@@ -72,8 +72,19 @@ def mksock(path):
     listener.bind(path)
     SOCKETS.append(listener)
 
+# The golden records the modes under <root>/state, and Go creates its own
+# directories 0700 and files 0600: the fixture's must not follow the umask.
+def make_dirs(path):
+    if not os.path.isdir(path):
+        make_dirs(os.path.dirname(path))
+        os.mkdir(path, 0o700)
+
+def write_file(path, text):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as stream:
+        stream.write(text)
+
 def fixture(root, setup):
-    os.makedirs(root + "/state")
+    make_dirs(root + "/state")
     os.makedirs(root + "/s")
     mksock(root + "/s/c.sock")
     os.symlink("c.sock", root + "/s/link.sock")

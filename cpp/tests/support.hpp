@@ -133,6 +133,15 @@ inline bool make_socket_dir(const std::string &path) {
     return !ec && ::chmod(path.c_str(), 0700) == 0;
 }
 
+/// Copies the program FROM to TO, mode 0700. A mount worker shows its own
+/// binary inside the minimal root, and the mode of a freshly linked binary is
+/// 0777 & ~umask of whoever built it, so a layout test runs such a copy.
+inline bool private_program_copy(const std::string &from, const std::string &to) {
+    std::error_code ec;
+    std::filesystem::copy_file(from, to, ec);
+    return !ec && ::chmod(to.c_str(), 0700) == 0;
+}
+
 /// Death sig of children of this process, set on the main thread before any
 /// test forks (cpp/tests/main.cpp). The kernel drops a thread's parent-death
 /// signal when that thread exits, so a test child must take it from a thread

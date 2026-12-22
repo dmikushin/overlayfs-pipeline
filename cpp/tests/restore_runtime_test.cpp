@@ -299,7 +299,10 @@ Row build_row(const std::string &name, const std::string &root_path, const std::
     const std::string root = root_path;
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
-    std::filesystem::create_directories(root + "/socket");
+    if (!ws::test::make_socket_dir(root + "/socket")) {
+        row.exit = -1;
+        return row;
+    }
     std::filesystem::create_directories(root + "/view");
     const std::string config = root + "/config.json";
     write_text(config, config_json(root) + "\n", 0600);
