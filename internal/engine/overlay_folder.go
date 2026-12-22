@@ -58,7 +58,7 @@ func (overlayFolder) RestoreLost(ctx context.Context, cfg *Config, r *folderReco
 }
 
 // Clean: nothing in the upper is work. A snapshot does not make a folder with
-// work clean: nothing brings a removed folder back by itself.
+// work clean: it goes with the folder (ruling R24).
 func (overlayFolder) Clean(ctx context.Context, cfg *Config, r *folderRecord) (bool, string, error) {
 	return overlayClean(r)
 }

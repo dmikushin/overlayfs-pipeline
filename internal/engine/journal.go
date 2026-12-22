@@ -103,8 +103,7 @@ func runPurge(cfg *Config, name string) error {
 		return fmt.Errorf("purge journal %s: %w", purgeJournalPath(cfg, name), err)
 	}
 	for i, path := range j.Paths {
-		// The snapshots of overlay folders below it have the clients' modes.
-		if err := removeTree(path); err != nil {
+		if err := os.RemoveAll(path); err != nil {
 			return fmt.Errorf("purge of project %s: remove %s: %w", name, path, err)
 		}
 		if i == 0 {

@@ -98,7 +98,9 @@ type folderRecord struct {
 	Lost     *folderLost     `json:"lost,omitempty"`
 	Restored *folderRestored `json:"restored,omitempty"`
 	// Snapshot: the overlay kind's last copy of the upper (overlay_snapshot.go).
-	Snapshot *overlaySnapshot `json:"snapshot,omitempty"`
+	// SnapshotError: why the last attempt to take a newer one failed.
+	Snapshot      *overlaySnapshot      `json:"snapshot,omitempty"`
+	SnapshotError *overlaySnapshotError `json:"snapshot_error,omitempty"`
 	// Lease: the sandbox holding the folder (folder_lease.go, amendment
 	// S5); release and the reaper leave a live lease's folder alone.
 	Lease *folderLease `json:"lease,omitempty"`
@@ -1146,13 +1148,6 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if l := liveLease(cfg, r); l != nil {
 		return usageError{fmt.Errorf("folder release %s refused: it is leased by %s; the holder releases it, or the lease frees when the holder exits or stops renewing", id, l.holder())}
 	}
-	if r.Kind == overlayKindName && r.Lost == nil && folderLostReason(r) == "" {
-		// The overlay kind's final state is taken by the daemon that serves it,
-		// so before the stop.
-		if err := stopOverlayFolder(ctx, cfg, r); err != nil {
-			return fmt.Errorf("folder release %s refused: its last snapshot could not be taken, so its upper stays: %w", id, err)
-		}
-	}
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
@@ -1180,7 +1175,7 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if err := removeFolder(ctx, cfg, r); err != nil {
 		return err
 	}
-	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID, "shadow", shadow, "snapshot", releasedSnapshot(cfg, r))
+	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID, "shadow", shadow)
 	fmt.Fprintf(os.Stdout, "released %s\n", id)
 	return nil
 }
@@ -1607,7 +1602,9 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		"lease": leaseView(cfg, r),
 	}
 	if r.Kind == overlayKindName {
-		view["snapshot"] = r.Snapshot
+		// The snapshot (null: none yet), why the last attempt failed, and the
+		// work the upper holds now.
+		view["snapshot"], view["snapshot_error"], view["changes"] = r.Snapshot, r.SnapshotError, overlayChangesOf(r)
 	}
 	return view
 }
@@ -1641,6 +1638,20 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 		fmt.Fprintf(os.Stdout, "\trestored\t%s from shadow %s of %s onto %s\n", x.At, x.Shadow, x.ShadowTaken, x.Base)
 		for _, l := range x.Lost {
 			fmt.Fprintf(os.Stdout, "\tlost\t%s\n", l)
+		}
+	}
+	if r.Kind == overlayKindName {
+		if r.Snapshot == nil {
+			fmt.Fprintf(os.Stdout, "\tsnapshot\tno snapshot yet\n")
+		} else {
+			note := ""
+			if !r.Snapshot.MappedFlushed {
+				note = " (stores into shared mappings may be missing)"
+			}
+			fmt.Fprintf(os.Stdout, "\tsnapshot\t%s%s\n", r.Snapshot.Taken, note)
+		}
+		if x := r.SnapshotError; x != nil {
+			fmt.Fprintf(os.Stdout, "\tsnapshot failed\t%s: %s\n", x.At, x.Reason)
 		}
 	}
 	for _, c := range r.Git.Conflicts {
@@ -1759,7 +1770,7 @@ func folderUnitCommand(command string, args []string) error {
 	case "shadow":
 		return folderShadowJob(r, fov)
 	case "snapshot":
-		return overlaySnapshotJob(r, fov, os.Stdout)
+		return overlaySnapshotJob(r, fov, cfg.MinFreeBytes, os.Stdout)
 	case "restore":
 		if r.Kind == overlayKindName {
 			return overlayRestoreJob(r, fov)

@@ -712,8 +712,8 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 		}
 	}
 	if r.Kind == overlayKindName {
-		if err := keepReleasedSnapshot(cfg, r); err != nil {
-			return fmt.Errorf("folder %s: keep its last snapshot: %w", r.ID, err)
+		if err := removeTree(r.snapshotsDir(cfg)); err != nil {
+			return fmt.Errorf("folder %s: remove its snapshots: %w", r.ID, err)
 		}
 	}
 	sn, closeSn, err := dial(cfg)

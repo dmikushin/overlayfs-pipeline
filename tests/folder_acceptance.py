@@ -145,7 +145,8 @@ class Env:
                     # run's files must be under a prefix it allows -- the run's root and its parent (the lanes' roots).
                     "-project-path", self.X, "-project-path", os.path.dirname(os.path.abspath(self.X)),
                     "-log-file", self.svc + "/audit.jsonl",
-                    "-checkpoint-depth", self.a.checkpoint_depth)
+                    "-checkpoint-depth", self.a.checkpoint_depth,
+                    "-default-worktree-reservation-bytes", str(getattr(self.a, "worktree_reservation", 256 << 20)))
         self.start_daemon()
         self.fixture()
 
@@ -1532,12 +1533,23 @@ def overlay_send(e, tag, source, env=(), name="ov", extra=""):
                     "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
 
 
+def small_disk(e, path):
+    """Put a 1 MiB filesystem at PATH, a directory of the service's, with what PATH holds; the caller unmounts it."""
+    disk = os.path.join(e.X, "small-disk")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, disk)
+    e.root("mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", disk)
+    e.root("cp", "-a", path + "/.", disk)
+    e.root("mount", "--bind", disk, path)
+    e.root("umount", disk)
+
+
 def overlay_durability(e):
     """O4 (task #116): the upper of an overlay folder survives. The folder pass snapshots it through the
     fork's daemon when it changed; a store loss brings the folder back on its pinned version with the
-    last snapshot's upper, also when the restore is killed at each of its points; a release keeps the
-    folder's final state; the reaper removes an idle folder without work and keeps one with work; a
-    purge of the base takes what was kept. Needs a testhooks build."""
+    last snapshot's upper, also when the restore is killed at each of its points. A disk without room keeps
+    the previous snapshot and says so. The snapshot goes with the folder (ruling R24): at release, also when
+    it is killed at each of its points, and at reap. The reaper removes an idle folder without work and
+    keeps one with work. Needs a testhooks build."""
     src = e.home + "/od-src"
     e.as_agent("sh", "-c", 'mkdir -p "$1/d" && echo a0 > "$1/a.txt" && echo b0 > "$1/b.txt" && echo dx > "$1/d/x.txt"', "sh", src)
     r = overlay_send(e, "od", src, name="od", extra="folder:\n  idle_reap_hours: 0.003\n")
@@ -1590,6 +1602,21 @@ def overlay_durability(e):
           e.as_svc("sh", "-c", 'ls "$(dirname "$1")"', "sh", t3.get("snapshot", "/none")).stdout.split() ==
           [os.path.basename(t3.get("snapshot", ""))],
           "entry=%r err=%r" % (t3, r3.stderr[-500:]))
+
+    # A store into a shared mapping that is still open, in a tree whose root only its owner may enter.
+    mapper = subprocess.Popen(["sudo", "-n", "-u", AGENT, "python3", "-c",
+                               "import mmap,sys\nf=open(sys.argv[1],'w+b'); f.truncate(4096); m=mmap.mmap(f.fileno(),4096)\n"
+                               "m[0:2]=b'aa'; m.flush(); m[0:2]=b'bb'; print('stored',flush=True); sys.stdin.read()", mnt + "/map"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd="/")
+    mapper.stdout.readline()
+    _, t = tick("od1")
+    got = e.root("head", "-c", "2", t.get("snapshot", "/none") + "/map", check_rc=False).stdout
+    mode = e.as_agent("stat", "-c", "%a", mnt).stdout.strip()
+    flushed = ((view("od1") or {}).get("snapshot") or {}).get("mapped_flushed")
+    mapper.stdin.close()
+    mapper.wait()
+    check("overlaydur_mapped_store_is_in", got == "bb" and flushed is True and mode == "700", "got=%r flushed=%r root_mode=%s entry=%r" % (got, flushed, mode, t))
+    e.as_agent("rm", mnt + "/map")
 
     # The ledger books the snapshot beside the upper.
     jobs = []
@@ -1651,53 +1678,125 @@ def overlay_durability(e):
     r = e.bs("folder", "release", "od2", check_rc=False)
     check("overlaydur_lost_folder_releases", r.returncode == 0 and view("od2") is None, r.stderr[-400:])
 
-    # The release: what was written since the last pass is kept too, a directory nobody may enter included.
-    e.as_agent("sh", "-c", 'echo final > "$1/final.txt" && mkdir "$1/shut" && echo in > "$1/shut/in" && chmod 0 "$1/shut"', "sh", mnt)
-    r = e.bs("folder", "release", "od1", check_rc=False)
-    kept = e.root("sh", "-c", 'ls -d "$1"/shadow/od/released/od1.* "$1"/projects/od/released/od1.* 2>/dev/null; true', "sh", e.svc).stdout.split()
-    body = e.root("sh", "-c", 'cat "$1/upper/final.txt" "$1/upper/shut/in" "$1/upper/new.txt" && grep -o \'"generation": "od.1.dir-1"\' "$1/record.json" && '
-                  'stat -c %a "$1/upper/shut"', "sh", (kept or ["/none"])[0], check_rc=False)
-    left = e.root("sh", "-c", 'ls -d "$1"/shadow/od/snapshots/* "$1"/projects/od/snapshots/* 2>/dev/null; true', "sh", e.svc).stdout.split()
-    check("overlaydur_release_keeps_the_final_state", r.returncode == 0 and view("od1") is None and len(kept) == 1 and
-          body.stdout.split() == ["final", "in", "n1", "n2", '"generation":', '"od.1.dir-1"', "0"] and left == [],
-          "rc=%d err=%r kept=%s body=%r %r left=%s" % (r.returncode, r.stderr[-900:], kept, body.stdout, body.stderr[-300:], left))
+    def snapshots(fid):
+        return e.root("sh", "-c", 'ls -d "$1"/shadow/od/snapshots/"$2" "$1"/projects/od/snapshots/"$2" 2>/dev/null; true', "sh", e.svc, fid).stdout.split()
 
-    # The reaper: an idle folder without work goes, one with work stays mounted.
-    new("od3")
+    def left_of(fid):
+        """What a removed folder must not leave: files, view, unit, pin of its version, ledger bookings."""
+        state = os.path.join(e.svc, "state", "folders", fid)
+        paths = [state + x for x in (".json", ".create", ".remove", ".restore")] + [
+            os.path.join(e.svc, "backend", "folders", fid), "%s-folders/%s" % (RUN, fid)]
+        out = [p for p in paths if e.root("test", "-e", p, check_rc=False).returncode == 0] + snapshots(fid)
+        out += [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-%s-" % fid)]
+        if unit_active(e, fid) == "active":
+            out.append("unit")
+        jobs = []
+        for _ in range(100):
+            e.bs("folder", "status", "od9", check_rc=False)  # kicks the pass
+            jobs = [j for j in json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or [] if j["Key"] == fid]
+            if not jobs:
+                break
+            time.sleep(0.1)
+        return out + ["booking " + j["Basis"] for j in jobs]
+
+    # The release, with a writer that does not stop and a directory nobody may enter: the folder goes whole.
+    # Status of od9 kicks the daemon's pass; its work keeps the reaper from it.
+    e.as_agent("sh", "-c", 'echo work > "$1/w"', "sh", new("od9")["mount"])
+    e.as_agent("sh", "-c", 'mkdir "$1/shut" && echo in > "$1/shut/in" && chmod 0 "$1/shut"', "sh", mnt)
+    tick("od1")
+    had = snapshots("od1")
+    stop = e.home + "/od-stop"
+    writer = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sh", "-c", 'until test -e "$2"; do echo x >> "$1/w.txt"; done',
+                               "sh", mnt, stop], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
+    time.sleep(0.3)
+    r = e.bs("folder", "release", "od1", check_rc=False)
+    e.as_agent("touch", stop)
+    writer.wait()
+    check("overlaydur_release_deletes_all", r.returncode == 0 and len(had) == 1 and view("od1") is None and left_of("od1") == [],
+          "rc=%d had=%s left=%s err=%r" % (r.returncode, had, left_of("od1"), r.stderr[-700:]))
+
+    # A release killed at each of its points is finished by the recovery pass.
+    points = [l.split("\t")[1] for l in sh([e.service_bs, "journal-points"]).stdout.splitlines() if l.startswith("folder-remove\t")]
+    check("overlaydur_remove_points", len(points) == 4, str(points))
+    for n, point in enumerate(points):
+        fid = "odk%d" % n
+        e.as_agent("sh", "-c", 'echo k > "$1/k.txt"', "sh", new(fid)["mount"])
+        tick(fid)
+        for _ in range(100):  # both bookings are there to be freed
+            e.bs("folder", "status", "od9", check_rc=False)
+            booked = [j["Basis"] for j in json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or [] if j["Key"] == fid]
+            if len(booked) == 2:
+                break
+            time.sleep(0.1)
+        had = snapshots(fid)
+        r = e.as_svc("env", "BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + once,
+                     e.service_bs, "folder", "-config", e.config, "-op", "release", "-id", fid, check_rc=False)
+        killed = e.root("test", "-e", os.path.join(once, point + ".killed"), check_rc=False).returncode == 0
+        r2 = e.as_svc(e.service_bs, "folder", "-config", e.config, "-op", "recover", check_rc=False)
+        for _ in range(100):  # the daemon's own recovery may have the folder
+            if e.root("test", "-e", os.path.join(e.svc, "state", "folders", fid + ".remove"), check_rc=False).returncode != 0:
+                break
+            time.sleep(0.1)
+        left = left_of(fid)
+        check("overlaydur_remove_" + point, killed and r.returncode != 0 and len(had) == 1 and len(booked) == 2 and left == [],
+              "killed=%s rc=%d recover=%d had=%s booked=%s left=%s err=%r" % (killed, r.returncode, r2.returncode, had, booked, left, r2.stderr[-500:]))
+
+    # A disk without room: the previous snapshot stays, the failure is reported, the release still works.
+    f5 = new("od5")
+    e.as_agent("sh", "-c", 'echo small > "$1/s.txt"', "sh", f5["mount"])
+    before = e.bs("folder", "ls", check_rc=False).stdout
+    _, t = tick("od5")
+    parent = os.path.dirname(os.path.dirname(t["snapshot"]))
+    old = view("od5")["snapshot"]["dir"]
+    small_disk(e, parent)
+    try:
+        e.as_agent("sh", "-c", 'head -c 3000000 /dev/zero > "$1/big"', "sh", f5["mount"])
+        r, t = tick("od5")
+        v = view("od5")
+        text = e.bs("folder", "ls", check_rc=False).stdout
+        check("overlaydur_no_room_keeps_the_previous", r.returncode == 0 and "free (min_free_bytes" in t.get("snapshot_error", "") and
+              v["snapshot"]["dir"] == old == t.get("snapshot") and "free (min_free_bytes" in v["snapshot_error"]["reason"] and
+              e.root("cat", old + "/s.txt").stdout == "small\n",
+              "entry=%r view=%r err=%r" % (t, (v["snapshot"], v["snapshot_error"]), r.stderr[-400:]))
+        check("overlaydur_ls_text", "\tsnapshot\tno snapshot yet\n" in before and "\tsnapshot\t" + v["snapshot"]["taken"] in text and
+              "\tsnapshot failed\t" in text, "before=%r after=%r" % (before[-400:], text[-900:]))
+        e.as_agent("rm", f5["mount"] + "/big")
+        r, t = tick("od5")
+        v = view("od5")
+        check("overlaydur_room_again", "snapshot_error" not in t and v["snapshot_error"] is None and v["snapshot"]["dir"] != old,
+              "entry=%r view=%r" % (t, (v["snapshot"], v["snapshot_error"])))
+        e.as_agent("sh", "-c", 'head -c 3000000 /dev/zero > "$1/big"', "sh", f5["mount"])
+        tick("od5")
+        e.root("sh", "-c", 'head -c 2000000 /dev/zero > "$1/filler" 2>/dev/null; true', "sh", parent)
+        r = e.bs("folder", "release", "od5", check_rc=False)
+        check("overlaydur_release_on_a_full_disk", r.returncode == 0 and left_of("od5") == [],
+              "rc=%d left=%s err=%r" % (r.returncode, left_of("od5"), r.stderr[-500:]))
+    finally:
+        e.root("umount", parent, check_rc=False)
+        e.root("rm", "-rf", os.path.join(parent, "od5"), check_rc=False)
+
+    # The reaper: an idle folder without work goes with its snapshot, one with work stays mounted.
+    f3 = new("od3")
     f4 = new("od4")
-    e.as_agent("sh", "-c", 'echo work > "$1/w.txt"', "sh", f4["mount"])
+    e.as_agent("sh", "-c", 'echo t > "$1/d/t" && rm "$1/d/t"', "sh", f3["mount"])  # leaves d in the upper: no work
+    e.as_agent("sh", "-c", 'rm "$1/a.txt"', "sh", f4["mount"])
+    changes = [(view(x) or {}).get("changes") for x in ("od3", "od4")]
     time.sleep(12)  # idle_reap_hours: 0.003 is 10.8 s
     since = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@od4.service", check_rc=False).stdout.strip()
     r3, t3 = tick("od3")
     r4, t4 = tick("od4")
     now = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@od4.service", check_rc=False).stdout.strip()
-    check("overlaydur_reaper", (t3.get("reap") == "removed" or view("od3") is None) and "w.txt" in str(t4.get("reap")) and view("od3") is None and
+    check("overlaydur_reaper", changes == [{"clean": True}, {"clean": False, "paths": ["a.txt (deleted)"]}] and
+          view("od3") is None and left_of("od3") == [] and "a.txt (deleted)" in str(t4.get("reap")) and
           (view("od4") or {}).get("state") == "active" and since == now != "0",
-          "empty=%r work=%r pids=%s/%s err=%r" % (t3, t4, since, now, (r3.stderr + r4.stderr)[-700:]))
+          "changes=%r empty=%r work=%r pids=%s/%s err=%r" % (changes, t3, t4, since, now, (r3.stderr + r4.stderr)[-700:]))
 
-    # A release under a writer that does not stop: refused with the folder mounted and nothing lost, or
-    # done with everything up to its end; released once the writer is gone, the kept copy is the last state.
-    stop = e.home + "/od-stop"
-    writer = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sh", "-c", 'n=0; until test -e "$2"; do n=$((n+1)); echo $n >> "$1/w.txt"; done',
-                               "sh", f4["mount"], stop], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
-    time.sleep(0.5)
-    r = e.bs("folder", "release", "od4", check_rc=False)
-    state = (view("od4") or {}).get("state")
-    e.as_agent("touch", stop)
-    writer.wait()
-    last = e.as_agent("cat", f4["mount"] + "/w.txt", check_rc=False).stdout
-    check("overlaydur_release_under_a_writer", r.returncode != 0 and "something still writes to it" in r.stderr and state == "active" and
-          last.count("\n") > 10, "rc=%d state=%s lines=%d err=%r" % (r.returncode, state, last.count("\n"), r.stderr[-500:]))
-    r = e.bs("folder", "release", "od4", check_rc=False)
-    kept = e.root("sh", "-c", 'cat "$1"/shadow/od/released/od4.*/upper/w.txt "$1"/projects/od/released/od4.*/upper/w.txt 2>/dev/null; true', "sh", e.svc).stdout
-    check("overlaydur_release_after_the_writer", r.returncode == 0 and kept == last and last != "",
-          "rc=%d kept=%d last=%d err=%r" % (r.returncode, len(kept), len(last), r.stderr[-400:]))
-
-    # The purge of the base takes what the releases kept.
+    # Nothing of the folders stands in the way of the base's purge.
+    for fid in ("od4", "od9"):
+        e.bs("folder", "release", fid, check_rc=False)
     d = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "od", "-purge", check_rc=False)
     left = e.root("sh", "-c", 'ls -d "$1"/shadow/od "$1"/projects/od 2>/dev/null; true', "sh", e.svc).stdout.split()
-    check("overlaydur_purge_takes_the_kept_ones", d.returncode == 0 and left == [],
-          "purge=%d left=%s err=%r" % (d.returncode, left, d.stderr[-700:]))
+    check("overlaydur_purge", d.returncode == 0 and left == [], "purge=%d left=%s err=%r" % (d.returncode, left, d.stderr[-700:]))
 
 
 def overlay(e):
@@ -1968,6 +2067,8 @@ def main():
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
     a.add_argument("--checkpoint-depth", default="24")
     a.add_argument("--keep", action="store_true")
+    # Half a folder's default cap, which the daemon books against memory: a host with 8 GiB needs less.
+    a.add_argument("--worktree-reservation", type=int, default=256 << 20)
     # S5 reaper: the project's folder.idle_reap_hours ("" = absent, the default 24 h).
     a.add_argument("--idle-reap-hours", default="")
     # 0 = no cap: isolates the fork defect max_upper_bytes + re-create of a removed name -> write

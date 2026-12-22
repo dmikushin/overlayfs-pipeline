@@ -199,10 +199,14 @@ gets has no repository (`repo` and `repo_mount` are empty) and its writes are pr
 - **Durability.** A folder is pinned to the base's version at `up` (`<name>.<epoch>.dir-<N>`). The folder pass
   (every 60 s) has the fork's daemon snapshot a changed upper to `<private>/<name>/snapshots/<id>`; writes wait
   while it copies. A store loss brings the folder back on its version with the last snapshot's upper; one that
-  was never snapshotted is marked lost. Sockets are copied as dead nodes. A release takes a last snapshot, is
-  refused when none can be taken, and leaves a non-empty one in `<private>/<name>/released/<id>.<ns>/`
-  (`record.json`, `upper`) until the base is purged. No command restores it into a new folder.
-- **Reaper.** An idle folder is removed only when its upper holds nothing outside the build directories.
+  was never snapshotted is marked lost. Sockets are copied as dead nodes. `folder ls` and `folder status` show
+  the snapshot's time or "no snapshot yet", and why the last attempt failed (the previous snapshot then stays);
+  both copies must fit on the disk beside `min_free_bytes` while one replaces the other.
+- **What deletes changes.** `workspace down` keeps the folder and its changes; the next `up` reuses them.
+  `workspace rm` refuses while the folder's upper holds changes (it names them), cannot be read or is lost.
+  `workspace rm --discard`, `folder release ID` and the reaper delete the folder and its snapshot for good:
+  nothing restores them. `folder release ID` has no such guard, only a live lease refuses it. The reaper takes
+  an idle folder only when its upper holds nothing outside the build directories.
 
 - **Versions and generations.** The published commit is the version. A snapshot is named
   `<name>.<epoch>.git-<oid>`, and a folder's base is the nearest generation of its commit (first-parent

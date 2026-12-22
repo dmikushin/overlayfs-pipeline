@@ -3,8 +3,8 @@ package engine
 // `workspace rm NAME [--discard]` (WORKSPACE-SPEC §4): remove a stopped
 // container - its record and its folders - and never the git bases it was
 // attached to. A folder's upper is the user's work in that container, so a
-// folder that its last shadow does not prove clean is refused unless the
-// caller passes --discard: the service's own rule for reaping an idle folder
+// folder that its last shadow (git) or its upper (overlay) does not prove clean
+// is refused unless the caller passes --discard: the service's own rule for reaping an idle folder
 // (folderReap, folder_shadow.go) is the same test, clean index and working
 // tree and no git or ignored work, and this command names the folder and the
 // reason it refuses instead of deleting it.
@@ -114,12 +114,22 @@ func workspaceRm(ctx context.Context, name string, discard bool) error {
 	return nil
 }
 
-// workspaceFolderRetained names what releasing the folder would delete, from
-// its last shadow, or "" when that shadow proves it clean. A folder with no
+// workspaceFolderRetained names what releasing the folder would delete: of an
+// overlay folder what the service found in its upper, of a git folder from
+// its last shadow, or "" when that proves it clean. A folder with no
 // shadow, or one whose shadow is stale beyond what the view reports, cannot be
 // proven clean, so it counts as retained work.
 func workspaceFolderRetained(f *workspaceFolderView) string {
 	if f == nil {
+		return ""
+	}
+	if c := f.Changes; c != nil {
+		switch {
+		case c.Error != "":
+			return "what it holds cannot be read: " + c.Error
+		case !c.Clean:
+			return "changes in its upper: " + strings.Join(c.Paths, ", ")
+		}
 		return ""
 	}
 	s := f.Shadow

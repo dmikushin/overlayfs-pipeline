@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -85,10 +86,10 @@ func mustAll(t *testing.T, errs ...error) {
 // snapshotNow runs the snapshot job for snapshot N and records its answer.
 func snapshotNow(t *testing.T, cfg *Config, r *folderRecord, fov, n string) {
 	t.Helper()
-	dir := filepath.Join(cfg.overlaySnapshotsDir(r.Project, r.ID), n)
+	dir := filepath.Join(r.snapshotsDir(cfg), n)
 	r.Pending = &folderPending{Op: "snapshot", Dir: dir}
 	var out bytes.Buffer
-	if err := overlaySnapshotJob(r, fov, &out); err != nil {
+	if err := overlaySnapshotJob(r, fov, 0, &out); err != nil {
 		t.Fatal(err)
 	}
 	r.Pending = nil
@@ -189,10 +190,10 @@ func writeShapes(t *testing.T, mnt string) {
 	mustAll(t, unix.Bind(fd, &unix.SockaddrUnix{Name: p("sock")}))
 }
 
-// TestOverlaySnapshotRoundTripAfterRelease: an upper snapshotted while mounted,
-// kept by the release and restored after the store is gone is the same upper,
-// shows the same tree, and counts against max_upper_bytes.
-func TestOverlaySnapshotRoundTripAfterRelease(t *testing.T) {
+// TestOverlaySnapshotRoundTripAfterAStoreLoss: an upper snapshotted while
+// mounted and restored after the store is gone is the same upper, shows the
+// same tree, and counts against max_upper_bytes.
+func TestOverlaySnapshotRoundTripAfterAStoreLoss(t *testing.T) {
 	cfg, r, fov := snapshotFixture(t, 32<<20)
 	writeShapes(t, r.Mount)
 	upper, view := treeLines(t, r.upper()), treeLines(t, r.Mount)
@@ -202,24 +203,10 @@ func TestOverlaySnapshotRoundTripAfterRelease(t *testing.T) {
 	}
 	sameTree(t, "the snapshot against the upper", upper, treeLines(t, r.Snapshot.Dir))
 
-	// The release: the mount and the store go, the snapshot stays.
 	mustAll(t, releaseFuseUnder(r.Mount), os.RemoveAll(r.Store))
-	kept := releasedSnapshot(cfg, r)
-	for range 2 { // again, as after a kill
-		mustAll(t, keepReleasedSnapshot(cfg, r))
-	}
-	if fileExists(cfg.overlaySnapshotsDir(r.Project, r.ID)) {
-		t.Fatal("the released folder's snapshots directory is still there")
-	}
-	var rec folderRecord
-	data, err := os.ReadFile(filepath.Join(kept, "record.json"))
-	mustAll(t, err, json.Unmarshal(data, &rec))
-	if rec.Generation != r.Generation {
-		t.Fatalf("the kept record names version %q, want %q", rec.Generation, r.Generation)
-	}
 
-	// A new store, filled from what the release kept.
-	r.Pending = &folderPending{Op: "restore", Dir: filepath.Join(kept, "upper")}
+	// A new store, filled from the snapshot.
+	r.Pending = &folderPending{Op: "restore", Dir: r.Snapshot.Dir}
 	mustAll(t, os.MkdirAll(r.Store, 0700), overlayRestoreJob(r, fov))
 	sameTree(t, "the restored upper", upper, treeLines(t, r.upper()))
 	mustAll(t, overlayRestoreJob(r, fov)) // again, as after a kill: the upper stays
@@ -400,32 +387,45 @@ func TestOverlaySnapshotStateSettles(t *testing.T) {
 	mustAll(t, removeTree(r.Snapshot.Dir))
 }
 
-// TestOverlaySnapshotHasAStoreNoTimeStampShows: a store into a shared mapping
-// may not have reached the upper, so the state reads unchanged and only a
-// forced snapshot (takeOverlaySnapshot's FORCE, at release) has it.
-func TestOverlaySnapshotHasAStoreNoTimeStampShows(t *testing.T) {
+// TestOverlaySnapshotNeedsRoomForBothCopies: the recorded snapshot stays until
+// the new one is recorded, so a disk that cannot hold the new one beside the
+// configured free space is refused before the copy, and the recorded one stays.
+func TestOverlaySnapshotNeedsRoomForBothCopies(t *testing.T) {
 	cfg, r, fov := snapshotFixture(t, 32<<20)
-	mustAll(t, os.WriteFile(filepath.Join(r.Mount, "map"), make([]byte, 4096), 0644))
-	f, err := os.OpenFile(filepath.Join(r.Mount, "map"), os.O_RDWR, 0)
-	mustAll(t, err)
-	defer f.Close()
-	m, err := unix.Mmap(int(f.Fd()), 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	mustAll(t, err)
-	defer unix.Munmap(m)
-	m[0] = 'a'
-	mustAll(t, unix.Msync(m, unix.MS_SYNC))
-	_, before, err := overlayUpperState(r.upper())
-	mustAll(t, err)
-	m[0] = 'b'
-	_, after, err := overlayUpperState(r.upper())
-	mustAll(t, err)
-	if before != after {
-		t.Error("the store shows in the state: FORCE is not needed")
-	}
+	mustAll(t, os.WriteFile(filepath.Join(r.Mount, "f"), []byte("f"), 0644))
 	snapshotNow(t, cfg, r, fov, "1")
-	data, err := os.ReadFile(filepath.Join(r.Snapshot.Dir, "map"))
-	if err != nil || len(data) == 0 || data[0] != 'b' {
-		t.Fatalf("the snapshot holds %q, %v, want the mapped store", data[:min(1, len(data))], err)
+	base := r.snapshotsDir(cfg)
+	r.Pending = &folderPending{Op: "snapshot", Dir: filepath.Join(base, "2")}
+	var out bytes.Buffer
+	err := overlaySnapshotJob(r, fov, 1<<60, &out)
+	if err == nil || !strings.Contains(err.Error(), "free (min_free_bytes") || out.Len() != 0 {
+		t.Fatalf("a snapshot without room: %v, report %q", err, out.String())
+	}
+	left, err := os.ReadDir(base)
+	if err != nil || len(left) != 1 || left[0].Name() != "1" {
+		t.Fatalf("left %v, %v, want the recorded snapshot alone", left, err)
+	}
+}
+
+// TestOverlaySnapshotTextSaysWhatIsMissing: the text form of a folder with no
+// snapshot, a whole one, one without the mapped stores, and a failed one.
+func TestOverlaySnapshotTextSaysWhatIsMissing(t *testing.T) {
+	r := &folderRecord{ID: "o", Kind: overlayKindName}
+	for _, c := range []struct {
+		s    *overlaySnapshot
+		e    *overlaySnapshotError
+		want string
+	}{
+		{nil, nil, "\tsnapshot\tno snapshot yet\n"},
+		{&overlaySnapshot{Taken: "T", MappedFlushed: true}, nil, "\tsnapshot\tT\n"},
+		{&overlaySnapshot{Taken: "T"}, nil, "\tsnapshot\tT (stores into shared mappings may be missing)\n"},
+		{&overlaySnapshot{Taken: "T", MappedFlushed: true}, &overlaySnapshotError{At: "A", Reason: "R"}, "\tsnapshot\tT\n\tsnapshot failed\tA: R\n"},
+	} {
+		r.Snapshot, r.SnapshotError = c.s, c.e
+		out, err := captureStdout(func() error { return printFolder(&Config{}, r, false) })
+		if err != nil || !strings.HasSuffix(out, c.want) {
+			t.Errorf("printed %q, %v, want it to end with %q", out, err, c.want)
+		}
 	}
 }
 
@@ -460,27 +460,83 @@ func TestOverlaySnapshotFailuresCarryTheForksReason(t *testing.T) {
 	}
 }
 
-// TestOverlayCleanIsAnUpperWithoutWork: what the reaper may remove.
-func TestOverlayCleanIsAnUpperWithoutWork(t *testing.T) {
+// TestOverlayWorkIsReadFromTheUpper: what the reaper and `workspace rm` take
+// for work, made through a real mount: the fork decides what an upper looks like
+// after a change and after its undoing.
+func TestOverlayWorkIsReadFromTheUpper(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		files []string
-		clean bool
+		name string
+		do   func(p func(string) string) error
+		want string
 	}{
-		{"empty", nil, true},
-		{"build output", []string{"a/build/o.o"}, true},
-		{"beside a build directory", []string{"a/build/o.o", "a/src.c"}, false},
-		{"ignored work in a build directory", []string{"a/build/x.keep"}, false},
-		{"whiteout file", []string{".wh.gone"}, false},
+		{"nothing", func(p func(string) string) error { _, err := os.ReadFile(p("gone/x")); return err }, ""},
+		{"a new file taken back", func(p func(string) string) error {
+			return errors.Join(os.WriteFile(p("gone/t"), nil, 0600), os.Remove(p("gone/t")), os.WriteFile(p("t"), nil, 0600), os.Remove(p("t")))
+		}, ""},
+		{"build output", func(p func(string) string) error {
+			return errors.Join(os.MkdirAll(p("a/build"), 0755), os.WriteFile(p("a/build/o.o"), nil, 0600))
+		}, ""},
+		{"beside a build directory", func(p func(string) string) error {
+			return errors.Join(os.MkdirAll(p("a/build"), 0755), os.WriteFile(p("a/src.c"), nil, 0600))
+		}, "a/src.c"},
+		{"ignored work in a build directory", func(p func(string) string) error {
+			return errors.Join(os.MkdirAll(p("a/build"), 0755), os.WriteFile(p("a/build/x.keep"), nil, 0600))
+		}, "a/build/x.keep"},
+		{"a deletion only", func(p func(string) string) error { return os.Remove(p("deleted")) }, "deleted (deleted)"},
+		{"a deletion below a directory", func(p func(string) string) error { return os.Remove(p("gone/x")) }, "gone/x (deleted)"},
+		{"a replaced directory", func(p func(string) string) error {
+			return errors.Join(os.RemoveAll(p("opaque")), os.Mkdir(p("opaque"), 0700))
+		}, "opaque/"},
+		{"a directory replaced on the way to a build directory", func(p func(string) string) error {
+			return errors.Join(os.RemoveAll(p("gone")), os.MkdirAll(p("gone/build"), 0700))
+		}, "gone/"},
+		{"a directory's attribute", func(p func(string) string) error { return unix.Setxattr(p("gone"), "user.k", []byte("v"), 0) }, "gone/"},
+		{"a directory's mode", func(p func(string) string) error { return os.Chmod(p("gone"), 0750) }, "gone/"},
+		{"a file below a directory", func(p func(string) string) error { return os.WriteFile(p("gone/new"), nil, 0600) }, "gone/new"},
+		{"a new directory nobody may enter", func(p func(string) string) error {
+			return errors.Join(os.Mkdir(p("shut"), 0700), os.WriteFile(p("shut/in"), nil, 0600), os.Chmod(p("shut"), 0))
+		}, "shut/"},
+		{"many", func(p func(string) string) error {
+			var err error
+			for i := range 7 {
+				err = errors.Join(err, os.WriteFile(p(fmt.Sprint("n", i)), nil, 0600))
+			}
+			return err
+		}, "n0, n1, n2, n3, n4, and more"},
 	} {
-		r := &folderRecord{ID: "o", Kind: overlayKindName, Store: t.TempDir(), BuildDirs: []string{"a/build"}, IgnoredWork: []string{"*.keep"}}
-		mustAll(t, os.Mkdir(r.upper(), 0700))
-		for _, f := range c.files {
-			mustAll(t, os.MkdirAll(filepath.Dir(filepath.Join(r.upper(), f)), 0700), os.WriteFile(filepath.Join(r.upper(), f), nil, 0600))
+		t.Run(c.name, func(t *testing.T) {
+			_, r, _ := snapshotFixture(t, 32<<20)
+			r.BuildDirs, r.IgnoredWork = []string{"a/build", "gone/build"}, []string{"*.keep"}
+			mustAll(t, c.do(func(rel string) string { return filepath.Join(r.Mount, rel) }))
+			got := overlayChangesOf(r)
+			if got.Error != "" || strings.Join(got.Paths, ", ") != c.want || got.Clean != (c.want == "") {
+				t.Fatalf("changes = %+v, want %q", got, c.want)
+			}
+			if clean, _, err := (overlayFolder{}).Clean(context.Background(), nil, r); err != nil || clean != got.Clean {
+				t.Fatalf("the reaper's verdict is %v, %v, the view's %v", clean, err, got.Clean)
+			}
+		})
+	}
+}
+
+// TestOverlayChangesUnreadableIsNotClean: a lost folder, a store that is gone
+// and an upper that cannot be read are never reported clean.
+func TestOverlayChangesUnreadableIsNotClean(t *testing.T) {
+	store := t.TempDir()
+	gone := &folderRecord{ID: "o", Kind: overlayKindName, Store: filepath.Join(store, "none")}
+	lost := &folderRecord{ID: "o", Kind: overlayKindName, Store: store, Lost: &folderLost{Reason: "why it is lost"}}
+	shut := &folderRecord{ID: "o", Kind: overlayKindName, Store: store}
+	mustAll(t, os.Mkdir(shut.upper(), 0))
+	defer os.Chmod(shut.upper(), 0700)
+	for _, c := range []struct {
+		r    *folderRecord
+		want string
+	}{{gone, "is gone"}, {lost, "why it is lost"}, {shut, "permission denied"}} {
+		if os.Geteuid() == 0 && c.r == shut {
+			continue
 		}
-		clean, why, err := overlayFolder{}.Clean(context.Background(), nil, r)
-		if err != nil || clean != c.clean || clean != (why == "") {
-			t.Errorf("%s: clean=%v why=%q err=%v, want clean=%v", c.name, clean, why, err, c.clean)
+		if got := overlayChangesOf(c.r); got.Clean || !strings.Contains(got.Error, c.want) {
+			t.Errorf("changes = %+v, want an error with %q", got, c.want)
 		}
 	}
 }

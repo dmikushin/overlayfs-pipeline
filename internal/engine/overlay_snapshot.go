@@ -12,13 +12,12 @@ package engine
 //     <private>/<project>/snapshots/<id>/<N>, on the disk the git kind's
 //     shadows are on. DIR appears only when it is whole and synced; the record
 //     then names it (Snapshot), and only after that the previous one goes.
-//   - Taken by the folder pass when the upper changed (overlayTick), and as the
-//     folder's last state at release and reap (stopOverlayFolder).
+//   - Taken by the folder pass when the upper changed (overlayTick). A failure
+//     keeps the previous snapshot and is recorded (SnapshotError).
 //   - After a store loss the upper is filled from the recorded snapshot by the
 //     fork's restore= (overlayRestoreLost, overlayRestoreJob).
-//   - A released or reaped folder's last snapshot, when it holds anything, stays
-//     as <private>/<project>/released/<id>.<ns>/{record.json,upper}
-//     (keepReleasedSnapshot) until the base is purged.
+//   - A snapshot lives as long as its folder (ruling R24): release, reap and
+//     rm delete it with the folder (removeFolder).
 
 import (
 	"bytes"
@@ -32,6 +31,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -52,11 +52,15 @@ type overlaySnapshot struct {
 	// The fork's answer: entries below the upper, bytes copied and shared
 	// (FICLONE), how long changes waited, and the socket nodes nobody listens
 	// on in a copy.
-	Entries        uint64   `json:"entries"`
-	CopiedBytes    uint64   `json:"copied_bytes"`
-	ReflinkedBytes uint64   `json:"reflinked_bytes"`
-	PausedUS       int64    `json:"paused_us"`
-	Sockets        []string `json:"sockets,omitempty"`
+	Entries        uint64 `json:"entries"`
+	CopiedBytes    uint64 `json:"copied_bytes"`
+	ReflinkedBytes uint64 `json:"reflinked_bytes"`
+	PausedUS       int64  `json:"paused_us"`
+	// MappedFlushed false: the kernel did not hand over the stores into shared
+	// mappings in time, so the snapshot may lack them. It is a snapshot all the
+	// same: their later write-back changes the upper, and the pass takes another.
+	MappedFlushed bool     `json:"mapped_flushed"`
+	Sockets       []string `json:"sockets,omitempty"`
 }
 
 // snapshotAnswer is the JSON line `fuse-overlayfs --snapshot` prints.
@@ -68,6 +72,7 @@ type snapshotAnswer struct {
 	ReflinkedBytes uint64   `json:"reflinked_bytes"`
 	PausedUS       int64    `json:"paused_us"`
 	TotalUS        int64    `json:"total_us"`
+	MappedFlushed  bool     `json:"mapped_flushed"`
 	Sockets        []string `json:"sockets"`
 }
 
@@ -85,12 +90,20 @@ func controlOption(r *folderRecord) string {
 	return ",control=" + r.controlSocket()
 }
 
-func (c *Config) overlaySnapshotsDir(project, id string) string {
-	return filepath.Join(c.folderPrivate(project), "snapshots", id)
+// overlaySnapshotError is the last snapshot's failure, until one succeeds.
+type overlaySnapshotError struct {
+	At     string `json:"at"`
+	Reason string `json:"reason"`
 }
 
-func (c *Config) releasedSnapshotsDir(project string) string {
-	return filepath.Join(c.folderPrivate(project), "released")
+// snapshotsDir holds R's snapshots: where the recorded one is, because
+// folderPrivate reads the store's filesystem, which a store loss may have
+// taken.
+func (r *folderRecord) snapshotsDir(cfg *Config) string {
+	if r.Snapshot != nil {
+		return filepath.Dir(r.Snapshot.Dir)
+	}
+	return filepath.Join(cfg.folderPrivate(r.Project), "snapshots", r.ID)
 }
 
 // overlayUpperState names the state of UPPER by what a change of it changes:
@@ -155,14 +168,29 @@ func removeTree(path string) error {
 
 // takeOverlaySnapshot has R's daemon snapshot the upper (the folder's lock
 // held, the tree mounted) and records it. It does nothing when the recorded
-// snapshot holds the upper's state, unless FORCE: stores into a shared mapping
-// that the kernel has not written back show in no time stamp.
-func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, force bool) error {
+// snapshot holds the upper's state. A failure leaves the previous snapshot and
+// is recorded, except a cancellation or a busy job, which the next pass ends.
+func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord) error {
+	err := newOverlaySnapshot(ctx, cfg, r)
+	var deferred refusal
+	switch {
+	case err == nil && r.SnapshotError == nil:
+		return nil
+	case err == nil:
+		r.SnapshotError = nil
+	case errors.As(err, &deferred):
+	default:
+		r.SnapshotError = &overlaySnapshotError{At: time.Now().UTC().Format(time.RFC3339), Reason: err.Error()}
+	}
+	return errors.Join(err, saveFolder(cfg, r))
+}
+
+func newOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord) error {
 	loose, full, err := overlayUpperState(r.upper())
 	if err != nil {
 		return fmt.Errorf("folder %s: read its upper: %w", r.ID, err)
 	}
-	if !force && r.Snapshot != nil && r.Snapshot.State == full {
+	if r.Snapshot != nil && r.Snapshot.State == full {
 		return nil
 	}
 	old, n := r.Snapshot, 0
@@ -171,13 +199,13 @@ func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, forc
 			return fmt.Errorf("folder %s: its record names the snapshot %s, which is not one of the engine's: %w", r.ID, old.Dir, err)
 		}
 	}
-	dir := filepath.Join(cfg.overlaySnapshotsDir(r.Project, r.ID), strconv.Itoa(n+1))
+	dir := filepath.Join(r.snapshotsDir(cfg), strconv.Itoa(n+1))
 	taken := time.Now().UTC().Format(time.RFC3339Nano)
 	var report map[string]any
 	err = folderJob(ctx, cfg, r, &folderPending{Op: "snapshot", Dir: dir}, &report)
 	r.Pending = nil
 	if err != nil {
-		return errors.Join(err, saveFolder(cfg, r))
+		return err
 	}
 	var a snapshotAnswer
 	data, err := json.Marshal(report)
@@ -185,7 +213,7 @@ func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, forc
 		err = json.Unmarshal(data, &a)
 	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("folder %s: the snapshot job's report: %w", r.ID, err), saveFolder(cfg, r))
+		return fmt.Errorf("folder %s: the snapshot job's report: %w", r.ID, err)
 	}
 	// The upper as the snapshot holds it: the state read before, with the
 	// ctimes the copy itself changed. When anything else moved, the state
@@ -195,7 +223,7 @@ func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, forc
 		state = f
 	}
 	r.Snapshot = &overlaySnapshot{Dir: dir, Taken: taken, State: state, Entries: a.Entries, CopiedBytes: a.CopiedBytes,
-		ReflinkedBytes: a.ReflinkedBytes, PausedUS: a.PausedUS, Sockets: a.Sockets}
+		ReflinkedBytes: a.ReflinkedBytes, PausedUS: a.PausedUS, MappedFlushed: a.MappedFlushed, Sockets: a.Sockets}
 	if err := saveFolder(cfg, r); err != nil {
 		return err
 	}
@@ -203,6 +231,9 @@ func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, forc
 		if err := removeTree(old.Dir); err != nil {
 			logger.Warn("folder snapshot: the previous one was not removed; the next snapshot job retries", "folder", r.ID, "dir", old.Dir, "error", err)
 		}
+	}
+	if !a.MappedFlushed {
+		logger.Warn("folder snapshot may lack stores into shared mappings: the kernel did not write them back in time", "folder", r.ID, "project", r.Project, "dir", dir)
 	}
 	logger.Info("folder snapshot taken", "folder", r.ID, "project", r.Project, "dir", dir, "entries", a.Entries,
 		"copied_bytes", a.CopiedBytes, "reflinked_bytes", a.ReflinkedBytes, "paused_us", a.PausedUS, "total_us", a.TotalUS,
@@ -212,8 +243,10 @@ func takeOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord, forc
 
 // overlaySnapshotJob is the snapshot job (folder-job, the host's namespaces):
 // it removes what a killed attempt left beside the recorded snapshot, asks the
-// daemon for the new one and prints its answer.
-func overlaySnapshotJob(r *folderRecord, fov string, out io.Writer) error {
+// daemon for the new one and prints its answer. The recorded one stays until
+// the new one is recorded, so both must fit beside MINFREE bytes: a disk that
+// is short is refused before the copy, not filled by it.
+func overlaySnapshotJob(r *folderRecord, fov string, minFree uint64, out io.Writer) error {
 	dir := r.Pending.Dir
 	base := filepath.Dir(dir)
 	if err := os.MkdirAll(base, 0700); err != nil {
@@ -231,6 +264,13 @@ func overlaySnapshotJob(r *folderRecord, fov string, out io.Writer) error {
 		if err := removeTree(p); err != nil {
 			return fmt.Errorf("folder %s: remove the unrecorded snapshot %s: %w", r.ID, p, err)
 		}
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs(base, &fs); err != nil {
+		return fmt.Errorf("folder %s: free space of %s: %w", r.ID, base, err)
+	}
+	if free, size := fs.Bavail*uint64(fs.Bsize), upperBytes(r); free < satAdd(size, minFree) {
+		return fmt.Errorf("folder %s: no snapshot: the upper holds %d bytes and %s has %d free (min_free_bytes %d)", r.ID, size, base, free, minFree)
 	}
 	return askSnapshot(r, fov, dir, out)
 }
@@ -258,86 +298,182 @@ func askSnapshot(r *folderRecord, fov, dir string, out io.Writer) error {
 	return err
 }
 
-// stopOverlayFolder stops R's tree with its last state in the recorded
-// snapshot. Only the running daemon can take one, so the snapshot comes before
-// the stop, and the stopped upper is compared with it: a change in between
-// (nothing holds the clients back) mounts the folder again for another.
-func stopOverlayFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
-	const attempts = 3
-	for range attempts {
-		if err := startFolderMount(cfg, r); err != nil {
-			return err
-		}
-		if err := takeOverlaySnapshot(ctx, cfg, r, true); err != nil {
-			return err
-		}
-		if err := stopFolderMount(cfg, r); err != nil {
-			return err
-		}
-		_, full, err := overlayUpperState(r.upper())
-		if err != nil {
-			return fmt.Errorf("folder %s: read its stopped upper: %w", r.ID, err)
-		}
-		if full == r.Snapshot.State {
-			return nil
-		}
-	}
-	err := fmt.Errorf("folder %s: its upper changed between the snapshot and the stop %d times: something still writes to it", r.ID, attempts)
-	if merr := startFolderMount(cfg, r); merr != nil {
-		err = fmt.Errorf("%w; and the folder could not be mounted again: %v", err, merr)
-	}
-	return err
-}
-
 // overlayTick: the overlay kind's pass - a snapshot when the upper changed
-// since the last one.
+// since the last one. A failed one is reported and does not end the pass: the
+// reaper after it needs no snapshot.
 func overlayTick(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
-	if err := takeOverlaySnapshot(ctx, cfg, r, false); err != nil {
-		return nil, err
+	entry := map[string]any{"id": r.ID, "kind": overlayKindName}
+	if err := takeOverlaySnapshot(ctx, cfg, r); err != nil {
+		var deferred refusal
+		if errors.As(err, &deferred) {
+			return nil, err
+		}
+		logger.Error("folder snapshot failed; the previous one stays", "folder", r.ID, "project", r.Project, "error", err)
+		entry["snapshot_error"] = err.Error()
 	}
-	return map[string]any{"id": r.ID, "kind": overlayKindName, "snapshot": r.Snapshot.Dir}, nil
+	if r.Snapshot != nil {
+		entry["snapshot"] = r.Snapshot.Dir
+	}
+	return entry, nil
 }
 
-// overlayClean: an overlay folder is clean when its upper holds no work: no
-// entry outside the build directories (and the directories leading to one),
-// and none in them that folder.ignored_work names.
-func overlayClean(r *folderRecord) (bool, string, error) {
+// overlayWork lists what R's upper holds that is work, as it is now: the first
+// five paths, and "and more" when there are others. A deleted lower entry is
+// "PATH (deleted)"; a new, replaced or changed directory is "PATH/", without
+// what is in it. Not work:
+//
+//   - the build directories, except what folder.ignored_work names in them, and
+//     a new directory that leads to one;
+//   - a directory the fork copied from the lower to write below it;
+//   - a whiteout over nothing: the fork leaves one for a file that was made and
+//     removed again.
+func overlayWork(r *folderRecord) ([]string, error) {
+	const shown = 5
 	var work []string
 	err := filepath.WalkDir(r.upper(), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, err := filepath.Rel(r.upper(), path)
-		if err != nil || rel == "." {
+		if err != nil || rel == "." || d.Name() == overlayOpaqueSentinel { // the marker was read with its directory
 			return err
 		}
-		build := underBuildDir(rel, r.BuildDirs)
-		for _, b := range r.BuildDirs {
-			build = build || d.IsDir() && strings.HasPrefix(b, rel+"/")
+		var st unix.Stat_t
+		if err := unix.Lstat(path, &st); err != nil {
+			return err
 		}
-		for _, g := range r.IgnoredWork {
-			build = build && !globCase(g, rel)
+		found, below := rel, error(nil)
+		if d.IsDir() {
+			found, below = rel+"/", filepath.SkipDir
 		}
-		if !build {
-			work = append(work, rel)
-			if len(work) == 5 {
-				return filepath.SkipAll
+		gone, white := strings.CutPrefix(d.Name(), overlayWhiteoutPrefix)
+		if white {
+			rel = filepath.Join(filepath.Dir(rel), gone)
+		}
+		white = white || overlayWhiteout(st)
+		switch {
+		case underBuildDir(rel, r.BuildDirs):
+			if len(r.IgnoredWork) == 0 {
+				return below
+			}
+			if white || !slices.ContainsFunc(r.IgnoredWork, func(g string) bool { return globCase(g, rel) }) {
+				return nil
+			}
+		case white:
+			low, err := lowerLayerOf(r, rel)
+			if err != nil || low == "" {
+				return err
+			}
+			found = rel + " (deleted)"
+		case d.IsDir():
+			if ok, err := dirWithoutWork(r, rel, st); err != nil || ok {
+				return err
 			}
 		}
-		return nil
+		if len(work) == shown {
+			work = append(work, "and more")
+			return filepath.SkipAll
+		}
+		work = append(work, found)
+		return below
 	})
 	if err != nil {
-		return false, "", fmt.Errorf("folder %s: read its upper: %w", r.ID, err)
+		return nil, fmt.Errorf("folder %s: read its upper: %w", r.ID, err)
 	}
-	if len(work) > 0 {
-		return false, "its upper holds changes outside the build directories: " + strings.Join(work, ", "), nil
+	return work, nil
+}
+
+// lowerLayerOf is the lower that shows REL when the upper hides nothing, "" when none.
+func lowerLayerOf(r *folderRecord, rel string) (string, error) {
+	parts, err := splitRel(rel)
+	if err != nil {
+		return "", err
 	}
-	return true, "", nil
+	for _, lower := range r.Lowers {
+		what, err := overlayLayerLookup(lower, parts)
+		if err != nil {
+			return "", err
+		}
+		if what != "pass" {
+			if what == "file" {
+				return lower, nil
+			}
+			return "", nil
+		}
+	}
+	return "", nil
+}
+
+// dirWithoutWork: the upper's directory REL (ST) is itself no work, so what is
+// in it decides: a new one that leads to a build directory, or the copy of a
+// lower directory with its mode, not replaced and with no attribute but the
+// fork's own.
+func dirWithoutWork(r *folderRecord, rel string, st unix.Stat_t) (bool, error) {
+	low, err := lowerLayerOf(r, rel)
+	if err != nil {
+		return false, err
+	}
+	if low == "" {
+		return slices.ContainsFunc(r.BuildDirs, func(b string) bool { return strings.HasPrefix(b, rel+"/") }), nil
+	}
+	lst, err := lstatNoFollow(low, rel)
+	if err != nil || lst.Mode != st.Mode {
+		return false, err
+	}
+	path := filepath.Join(r.upper(), rel)
+	names := make([]byte, 64<<10) // XATTR_LIST_MAX
+	n, err := unix.Llistxattr(path, names)
+	if err != nil {
+		return false, err
+	}
+	for _, x := range strings.Split(strings.TrimRight(string(names[:n]), "\x00"), "\x00") {
+		if x != "" && !strings.HasPrefix(x, "user.fuseoverlayfs.") && !strings.HasPrefix(x, "user.overlay.") && !strings.HasPrefix(x, "trusted.overlay.") {
+			return false, nil
+		}
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false, err
+	}
+	defer unix.Close(fd)
+	return !overlayOpaqueFD(fd), nil
+}
+
+// overlayClean: an overlay folder is clean when its upper holds no work.
+func overlayClean(r *folderRecord) (bool, string, error) {
+	work, err := overlayWork(r)
+	if err != nil || len(work) == 0 {
+		return err == nil, "", err
+	}
+	return false, "its upper holds changes: " + strings.Join(work, ", "), nil
+}
+
+// overlayChanges is what a folder view says of the work in an overlay folder:
+// read from the upper at the request, not from the last snapshot. Error: why it
+// cannot be said; the folder then does not count as clean.
+type overlayChanges struct {
+	Clean bool     `json:"clean"`
+	Paths []string `json:"paths,omitempty"`
+	Error string   `json:"error,omitempty"`
+}
+
+func overlayChangesOf(r *folderRecord) overlayChanges {
+	if r.Lost != nil {
+		return overlayChanges{Error: "the folder is lost: " + r.Lost.Reason}
+	}
+	if why := folderLostReason(r); why != "" {
+		return overlayChanges{Error: why}
+	}
+	work, err := overlayWork(r)
+	if err != nil {
+		return overlayChanges{Error: err.Error()}
+	}
+	return overlayChanges{Clean: len(work) == 0, Paths: work}
 }
 
 // overlayReap: the reaper's step for an idle overlay folder. One that holds
-// work is kept without being unmounted; one that does not is stopped with a
-// last snapshot, looked at again and removed.
+// work is kept without being unmounted; one that does not is stopped, looked at
+// again and removed.
 func overlayReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours float64) (string, error) {
 	kept := func(why string) (string, error) {
 		logger.Info("folder reaper: idle folder kept", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID,
@@ -351,7 +487,7 @@ func overlayReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours 
 	if !clean {
 		return kept(why)
 	}
-	if err := stopOverlayFolder(ctx, cfg, r); err != nil {
+	if err := stopFolderMount(cfg, r); err != nil {
 		return "", err
 	}
 	if clean, why, err = overlayClean(r); err != nil || !clean {
@@ -367,50 +503,8 @@ func overlayReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours 
 		return "", err
 	}
 	logger.Info("folder reaped", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID, "idle_hours", idle,
-		"idle_reap_hours", hours, "snapshot", releasedSnapshot(cfg, r), "proof", "its upper holds nothing outside "+strings.Join(r.BuildDirs, ":"))
+		"idle_reap_hours", hours, "proof", "no work in its upper outside "+strings.Join(r.BuildDirs, ":"))
 	return "removed", nil
-}
-
-// releasedSnapshot is where the last snapshot of the removed folder R is kept,
-// "" when there is none or its upper was empty.
-func releasedSnapshot(cfg *Config, r *folderRecord) string {
-	if r.Snapshot == nil || r.Snapshot.Entries == 0 {
-		return ""
-	}
-	taken, err := time.Parse(time.RFC3339Nano, r.Snapshot.Taken)
-	if err != nil {
-		return ""
-	}
-	// The time in the name: the id may be used again.
-	return filepath.Join(cfg.releasedSnapshotsDir(r.Project), fmt.Sprintf("%s.%d", r.ID, taken.UnixNano()))
-}
-
-// keepReleasedSnapshot is removeFolder's step for an overlay folder: its last
-// snapshot moves out of the folder's directory with the record that says what
-// it is an upper of (Generation), and the directory goes. A rerun after a kill
-// finds the snapshot moved and finishes.
-func keepReleasedSnapshot(cfg *Config, r *folderRecord) error {
-	if kept := releasedSnapshot(cfg, r); kept != "" && fileExists(r.Snapshot.Dir) {
-		if err := os.MkdirAll(kept, 0700); err != nil {
-			return err
-		}
-		data, err := json.MarshalIndent(r, "", " ")
-		if err != nil {
-			return err
-		}
-		if err := writeAtomic(filepath.Join(kept, "record.json"), append(data, '\n')); err != nil {
-			return err
-		}
-		if err := os.Rename(r.Snapshot.Dir, filepath.Join(kept, "upper")); err != nil {
-			return err
-		}
-		for _, dir := range []string{kept, filepath.Dir(kept)} {
-			if err := fsyncDir(dir); err != nil {
-				return err
-			}
-		}
-	}
-	return removeTree(cfg.overlaySnapshotsDir(r.Project, r.ID))
 }
 
 // usableSnapshot is the recorded snapshot of R, or why there is none to restore.
