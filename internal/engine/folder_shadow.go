@@ -515,7 +515,7 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 		}
 		return map[string]any{"id": id, "action": "restored", "restored": r.Restored, "lost": r.Lost}, nil
 	}
-	if r.Pending != nil && r.Pending.Op != "shadow" {
+	if r.Pending != nil && r.Pending.Op != "shadow" && r.Pending.Op != "snapshot" {
 		return map[string]any{"id": id, "busy": "a " + r.Pending.Op + " is unfinished (the recovery pass ends it)"}, nil
 	}
 	if r.Lost != nil {
@@ -531,7 +531,7 @@ func folderTickOne(ctx context.Context, cfg *Config, id string) (map[string]any,
 	if why := folderLostReason(r); why != "" {
 		return k.RestoreLost(ctx, cfg, r, why)
 	}
-	if r.Git == nil || r.Git.Repo == "" {
+	if k.Kind() == (gitFolder{}).Kind() && (r.Git == nil || r.Git.Repo == "") {
 		return nil, nil // no repository: no shadow, nothing to tick
 	}
 	return folderTickAfter(ctx, cfg, r, k)
@@ -599,6 +599,9 @@ func gitTick(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any,
 // in the shadow repository (written and fsynced by the job). Otherwise it is
 // mounted again. Either way an audit line says why.
 func folderReap(ctx context.Context, cfg *Config, r *folderRecord, idle, hours float64) (string, error) {
+	if r.Kind == overlayKindName {
+		return overlayReap(ctx, cfg, r, idle, hours)
+	}
 	waitKeep := func() string {
 		keep := "it waits for its next request (ruling F8): " + r.Git.Waiting.Reason
 		logger.Info("folder reaper: idle folder kept", "folder", r.ID, "project", r.Project, "owner_uid", r.OwnerUID,
@@ -708,6 +711,11 @@ func removeFolder(ctx context.Context, cfg *Config, r *folderRecord) error {
 			return err
 		}
 	}
+	if r.Kind == overlayKindName {
+		if err := keepReleasedSnapshot(cfg, r); err != nil {
+			return fmt.Errorf("folder %s: keep its last snapshot: %w", r.ID, err)
+		}
+	}
 	sn, closeSn, err := dial(cfg)
 	if err != nil {
 		return err
@@ -802,7 +810,11 @@ func recoverRestore(ctx context.Context, cfg *Config, id string) error {
 		return finishRestore(cfg, r, j.Restored)
 	}
 	logger.Info("folder restore recovered: run again", "folder", id, "store", j.Why)
-	_, err = folderRestoreLost(ctx, cfg, r, j.Why)
+	k, err := folderKindOf(r)
+	if err != nil {
+		return err
+	}
+	_, err = k.RestoreLost(ctx, cfg, r, j.Why)
 	return err
 }
 
@@ -862,6 +874,12 @@ func runFolderPass(ctx context.Context, cfg *Config, self string) {
 				// The device of the directory that holds the shadow repositories.
 				dev, _ := deviceOf(filepath.Dir(filepath.Dir(r.Git.Repo)))
 				shadows[r.ID] = folderShadowBooking{project: r.Project, cap: r.shadowCap(), bytes: dirBytes(r.shadowRepo()), dev: dev}
+			}
+			if r.Kind == overlayKindName && r.Snapshot != nil {
+				// The snapshot is a copy of the upper, so the upper's cap.
+				dir := filepath.Dir(r.Snapshot.Dir)
+				dev, _ := deviceOf(dir)
+				shadows[r.ID] = folderShadowBooking{project: r.Project, cap: r.shadowCap(), bytes: dirBytes(dir), dev: dev}
 			}
 		}
 	}

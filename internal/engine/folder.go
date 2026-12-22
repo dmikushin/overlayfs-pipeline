@@ -97,6 +97,8 @@ type folderRecord struct {
 	// Restored: what its last rebuild kept and lost.
 	Lost     *folderLost     `json:"lost,omitempty"`
 	Restored *folderRestored `json:"restored,omitempty"`
+	// Snapshot: the overlay kind's last copy of the upper (overlay_snapshot.go).
+	Snapshot *overlaySnapshot `json:"snapshot,omitempty"`
 	// Lease: the sandbox holding the folder (folder_lease.go, amendment
 	// S5); release and the reaper leave a live lease's folder alone.
 	Lease *folderLease `json:"lease,omitempty"`
@@ -171,11 +173,14 @@ type folderCleaned struct {
 }
 
 type folderPending struct {
-	Op        string   `json:"op"` // prepare, rechain, settle, remove, undelete
+	Op        string   `json:"op"` // prepare, rechain, settle, remove, undelete, shadow, snapshot, restore
 	Paths     []string `json:"paths,omitempty"`
 	Base      string   `json:"base,omitempty"`
 	OldBase   string   `json:"old_base,omitempty"`
 	NewLowers []string `json:"new_lowers,omitempty"`
+	// Dir: the snapshot an overlay folder's snapshot job makes, or its restore
+	// job reads.
+	Dir string `json:"dir,omitempty"`
 }
 
 func (r *folderRecord) upper() string   { return filepath.Join(r.Store, "upper") }
@@ -1141,6 +1146,13 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if l := liveLease(cfg, r); l != nil {
 		return usageError{fmt.Errorf("folder release %s refused: it is leased by %s; the holder releases it, or the lease frees when the holder exits or stops renewing", id, l.holder())}
 	}
+	if r.Kind == overlayKindName && r.Lost == nil && folderLostReason(r) == "" {
+		// The overlay kind's final state is taken by the daemon that serves it,
+		// so before the stop.
+		if err := stopOverlayFolder(ctx, cfg, r); err != nil {
+			return fmt.Errorf("folder release %s refused: its last snapshot could not be taken, so its upper stays: %w", id, err)
+		}
+	}
 	if err := stopFolderMount(cfg, r); err != nil {
 		return err
 	}
@@ -1168,7 +1180,7 @@ func folderRelease(ctx context.Context, cfg *Config, uid int, id string) error {
 	if err := removeFolder(ctx, cfg, r); err != nil {
 		return err
 	}
-	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID, "shadow", shadow)
+	logger.Info("folder released", "folder", id, "project", r.Project, "owner_uid", r.OwnerUID, "shadow", shadow, "snapshot", releasedSnapshot(cfg, r))
 	fmt.Fprintf(os.Stdout, "released %s\n", id)
 	return nil
 }
@@ -1559,7 +1571,7 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		r2.Git = &folderGit{}
 		r = &r2
 	}
-	return map[string]any{
+	view := map[string]any{
 		"id": r.ID, "project": r.Project, "owner_uid": r.OwnerUID,
 		"mount": r.Mount, "parent": r.Parent, "path_in_container": r.PathInContainer,
 		// The sandbox binds the parent at the build path's directory, so
@@ -1594,6 +1606,10 @@ func folderView(cfg *Config, r *folderRecord) map[string]any {
 		// S5: the lease (holder, liveness).
 		"lease": leaseView(cfg, r),
 	}
+	if r.Kind == overlayKindName {
+		view["snapshot"] = r.Snapshot
+	}
+	return view
 }
 
 func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
@@ -1616,7 +1632,12 @@ func printFolder(cfg *Config, r *folderRecord, asJSON bool) error {
 	if r.Lost != nil {
 		fmt.Fprintf(os.Stdout, "\tlost\t%s: %s (store: %s)\n", r.Lost.At, r.Lost.Reason, r.Lost.Store)
 	}
-	if x := r.Restored; x != nil {
+	if x := r.Restored; x != nil && r.Kind == overlayKindName {
+		fmt.Fprintf(os.Stdout, "\trestored\t%s onto %s: %s\n", x.At, x.Base, strings.Join(x.Kept, "; "))
+		for _, l := range x.Lost {
+			fmt.Fprintf(os.Stdout, "\tlost\t%s\n", l)
+		}
+	} else if x != nil {
 		fmt.Fprintf(os.Stdout, "\trestored\t%s from shadow %s of %s onto %s\n", x.At, x.Shadow, x.ShadowTaken, x.Base)
 		for _, l := range x.Lost {
 			fmt.Fprintf(os.Stdout, "\tlost\t%s\n", l)
@@ -1737,7 +1758,12 @@ func folderUnitCommand(command string, args []string) error {
 		return folderUndelete(r)
 	case "shadow":
 		return folderShadowJob(r, fov)
+	case "snapshot":
+		return overlaySnapshotJob(r, fov, os.Stdout)
 	case "restore":
+		if r.Kind == overlayKindName {
+			return overlayRestoreJob(r, fov)
+		}
 		return folderRestoreJob(cfg, r, fov)
 	case "settle":
 		// A rollback: the private mounts and scratch of a killed job go.
@@ -1913,7 +1939,7 @@ func folderMountOptionsWith(r *folderRecord, classifier string) string {
 		"allow_other", "squash_to_uid=" + strconv.Itoa(r.OwnerUID), "squash_to_gid=" + strconv.Itoa(r.OwnerGID),
 		"lockfile=" + r.lock(), "trash=" + r.trash(), "trash_max=" + strconv.FormatUint(r.TrashMaxBytes, 10),
 		"max_upper_bytes=" + strconv.FormatUint(r.MaxUpperBytes, 10),
-	}, ",") + classifier + trashExclude(r.BuildDirs)
+	}, ",") + classifier + trashExclude(r.BuildDirs) + controlOption(r)
 }
 
 // folderClassifierOptions: the git directory and refs the fork's trash
@@ -1981,7 +2007,7 @@ func folderDirs(r *folderRecord) error {
 }
 
 func folderMount(r *folderRecord, fov string) error {
-	if r.Pending != nil && r.Pending.Op != "shadow" {
+	if r.Pending != nil && r.Pending.Op != "shadow" && r.Pending.Op != "snapshot" {
 		return fmt.Errorf("folder-mount: folder %s has an unfinished %s; not mounting", r.ID, r.Pending.Op)
 	}
 	if err := folderDirs(r); err != nil {
@@ -2152,7 +2178,8 @@ func folderRemove(r *folderRecord) error {
 	if r.Git != nil && r.Git.RepoMount != "" {
 		_ = sessionCommand("fusermount3", "-u", "-z", r.Git.RepoMount).Run()
 	}
-	if err := os.RemoveAll(r.Store); err != nil {
+	// The upper has the client's modes: a directory of mode 000 included.
+	if err := removeTree(r.Store); err != nil {
 		return fmt.Errorf("folder-job: remove %s: %w", r.Store, err)
 	}
 	killPoint("folder-remove-job-store")

@@ -18,9 +18,9 @@ package engine
 // received and says so); <N>.seeded carries the sha256 the snapshot was made
 // from, which is how a retry tells its own snapshot from a killed attempt's.
 //
-// Overlay folders have no durability until #116 (rule 4): a store loss marks a
-// folder lost with its reason; the versions the base references are re-seeded
-// from their tars.
+// After a store loss the versions the base references are re-seeded from their
+// tars, and the folders come back from the snapshots of their uppers
+// (overlay_snapshot.go).
 
 import (
 	"archive/tar"

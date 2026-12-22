@@ -196,9 +196,13 @@ and `workspace overlay rm NAME` are the `git` words over the same records (rm re
 attaches the base). A container attaches the base with `overlays:` beside or instead of `gits:`; the folder it
 gets has no repository (`repo` and `repo_mount` are empty) and its writes are private as for any folder.
 
-- **Volatile until #116.** A folder is pinned to the base's version at `up`
-  (`<name>.<epoch>.dir-<N>`); after a store loss that upper is not yet re-seeded, so the folder's changes are
-  lost. Commit or copy anything that matters outside the base.
+- **Durability.** A folder is pinned to the base's version at `up` (`<name>.<epoch>.dir-<N>`). The folder pass
+  (every 60 s) has the fork's daemon snapshot a changed upper to `<private>/<name>/snapshots/<id>`; writes wait
+  while it copies. A store loss brings the folder back on its version with the last snapshot's upper; one that
+  was never snapshotted is marked lost. Sockets are copied as dead nodes. A release takes a last snapshot, is
+  refused when none can be taken, and leaves a non-empty one in `<private>/<name>/released/<id>.<ns>/`
+  (`record.json`, `upper`) until the base is purged. No command restores it into a new folder.
+- **Reaper.** An idle folder is removed only when its upper holds nothing outside the build directories.
 
 - **Versions and generations.** The published commit is the version. A snapshot is named
   `<name>.<epoch>.git-<oid>`, and a folder's base is the nearest generation of its commit (first-parent

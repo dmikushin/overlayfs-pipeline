@@ -136,7 +136,7 @@ journal.go:dropKilledUp	unlink	idempotent:journal.go:finishUps
 journal.go:endUpJournal	unlink	idempotent:journal.go:finishUps
 journal.go:finishReleases	unlink	idempotent:journal.go:recoveryPass
 journal.go:finishUps	rmtree,unlink	idempotent:journal.go:recoveryPass
-journal.go:runPurge	rmtree,unlink	journal
+journal.go:runPurge	unlink	journal
 journal.go:sweepAtomicTemps	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepGitLocks	unlink	idempotent:journal.go:recoveryPass
 journal.go:sweepIncoming	unlink	idempotent:journal.go:sweepIncoming (a sweep of stale spool files; rerun at every recoveryPass)
@@ -231,3 +231,9 @@ reaper_inject.go:save	overwrite	idempotent:test-only (tests/reaper_inject.go, a 
 # folder_overlay.go, folder_safepath.go, jobcgroup.go), Remove calls whose context is not named ctx (publication.go:
 # close and runBuild remove snapshots, their rows say only unlink), and the C++ port.
 # signed-by: Dario agent (reviewer SIGN125, subagent of a94bc19d64b2d82c2) 2026-12-22 3b90e18a
+# Slice SNAPDUR (task #116, UNSIGNED: the signature above does not cover these rows) added the rows of
+# overlay_snapshot.go and narrowed journal.go:runPurge to unlink (its rmtree is overlay_snapshot.go:removeTree now).
+overlay_snapshot.go:removeTree	rmtree	idempotent:overlay_snapshot.go:removeTree (its callers rerun it: overlaySnapshotJob for unrecorded snapshots, removeFolder and folderRemove from <id>.remove, overlayRestoreJob, runPurge from the purge journal)
+overlay_snapshot.go:keepReleasedSnapshot	overwrite,rename	idempotent:folder_shadow.go:recoverRemove (step of removeFolder: the journal reruns it, a snapshot already moved is left; TestOverlaySnapshotRoundTripAfterRelease runs it twice)
+overlay_snapshot.go:overlayRestoreLost	gc,unlink	journal
+overlay_snapshot.go:overlayRestoreJob	rename,rmtree	idempotent:folder_shadow.go:recoverRestore (reruns the job: <store>/upper.restore is removed and filled again, an upper in place is left; folder_acceptance --only overlaydur, kill points of folder-restore)

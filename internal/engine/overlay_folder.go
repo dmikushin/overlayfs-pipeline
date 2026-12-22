@@ -6,12 +6,10 @@ package engine
 // Its record names the version it was created on (Generation, the base's own
 // version key, opaque here) and pins the layers it mounts (Lowers).
 //
-// O2 is the plumbing: the kind exists, the record is written with it when the
-// base's kind is overlay (O3), and every generic path asks folderKindOf instead
-// of testing the repository. What makes such a folder durable -- a shadow
-// through the fork's own snapshot operation, a restore after a store loss --
-// is O4; until then its Tick keeps nothing current and its RestoreLost
-// rebuilds nothing, which is why neither is allowed to be the git kind's.
+// The kind exists, the record is written with it when the base's kind is
+// overlay (O3), and every generic path asks folderKindOf instead of testing the
+// repository. What makes such a folder durable (O4) is overlay_snapshot.go: the
+// fork's own snapshots of the upper.
 
 import (
 	"context"
@@ -48,22 +46,19 @@ func (overlayFolder) ClassifierOptions(r *folderRecord) string { return folderCl
 // that has them).
 func (overlayFolder) Stamp(r *folderRecord) int64 { return folderStamp(r) }
 
-// Tick keeps nothing current at O2: the folder's runtime is its lowers and its
-// upper, and nothing of it is recorded elsewhere. O4 adds the shadow through
-// the fork's snapshot operation.
+// Tick keeps the snapshot of the upper current.
 func (overlayFolder) Tick(ctx context.Context, cfg *Config, r *folderRecord) (map[string]any, error) {
-	return map[string]any{"id": r.ID, "kind": "overlay"}, nil
+	return overlayTick(ctx, cfg, r)
 }
 
-// RestoreLost is not the git kind's: a folder whose store went is neither
-// rebuilt from a shadow it does not have nor declared lost (O4 decides what a
-// lost overlay folder is). The entry says so and the record is left alone.
+// RestoreLost is not the git kind's: the folder comes back on the version it is
+// pinned to, with the upper of its last snapshot.
 func (overlayFolder) RestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why string) (map[string]any, error) {
-	return map[string]any{"id": r.ID, "kind": "overlay", "restore": "deferred: an overlay folder has no shadow to rebuild it from yet (O4); its store went with " + why}, nil
+	return overlayRestoreLost(ctx, cfg, r, why)
 }
 
-// Clean: nothing of an overlay folder's runtime can be rebuilt from what the
-// engine keeps, so no idle overlay folder is clean and the reaper keeps it.
+// Clean: nothing in the upper is work. A snapshot does not make a folder with
+// work clean: nothing brings a removed folder back by itself.
 func (overlayFolder) Clean(ctx context.Context, cfg *Config, r *folderRecord) (bool, string, error) {
-	return false, "an overlay folder has no shadow to rebuild its runtime from yet (O4)", nil
+	return overlayClean(r)
 }

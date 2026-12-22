@@ -1504,6 +1504,202 @@ def safepath(a):
         check(check_name, p.returncode == 0 and "--- PASS" in p.stdout, "rc=%d %s" % (p.returncode, " | ".join(fails)[:400] or p.stderr[-300:]))
 
 
+def overlay_work(e):
+    """The directory of the tars and project files. They are read by the service, so they are made in a
+    directory it can read (the agent's home is not), and up runs as the service user with -config: the
+    descriptor form of the request, which the user program's `up` (cmd/workspace) does not carry yet."""
+    work = os.path.join(e.X, "ov-work")
+    e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, work)
+    return work
+
+
+def overlay_send(e, tag, source, env=(), name="ov", extra=""):
+    """Tar the tree SOURCE and send it: the project file on 3, the tar on 4, both declared. The
+    descriptors are opened by the service user's own shell (sudo closes inherited ones), so the
+    numbers the flags carry are 3 and 4. ENV, when given, is the operator's own environment
+    (the kill hooks of the test build). EXTRA: more lines of the project file."""
+    work = overlay_work(e)
+    tar, spec = os.path.join(work, tag + ".tar"), os.path.join(work, tag + ".yml")
+    e.root("tar", "-c", "-f", tar, "-C", source, ".")
+    e.root("chown", "%s:%s" % (SVC, SVC), tar)
+    size = e.as_svc("stat", "-c", "%s", tar).stdout.strip()
+    sha = e.as_svc("sha256sum", tar).stdout.split()[0]
+    e.as_svc("sh", "-c", 'cat > "$1"', "sh", spec,
+             inp="version: 1\nproject: %s\npath: %s/%s\n%s" % (name, e.bp, name, extra))
+    return e.as_svc("env", *env, "sh", "-c",
+                    'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 '
+                    '-kind overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
+                    "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
+
+
+def overlay_durability(e):
+    """O4 (task #116): the upper of an overlay folder survives. The folder pass snapshots it through the
+    fork's daemon when it changed; a store loss brings the folder back on its pinned version with the
+    last snapshot's upper, also when the restore is killed at each of its points; a release keeps the
+    folder's final state; the reaper removes an idle folder without work and keeps one with work; a
+    purge of the base takes what was kept. Needs a testhooks build."""
+    src = e.home + "/od-src"
+    e.as_agent("sh", "-c", 'mkdir -p "$1/d" && echo a0 > "$1/a.txt" && echo b0 > "$1/b.txt" && echo dx > "$1/d/x.txt"', "sh", src)
+    r = overlay_send(e, "od", src, name="od", extra="folder:\n  idle_reap_hours: 0.003\n")
+    check("overlaydur_base", r.returncode == 0, "rc=%d err=%r" % (r.returncode, r.stderr[-500:]))
+
+    def tick(fid, env=()):
+        for _ in range(100):
+            r = e.as_svc("env", *env, e.service_bs, "folder", "-config", e.config, "-op", "tick", "-id", fid, "-json", check_rc=False)
+            try:
+                entry = (json.loads(r.stdout.splitlines()[0]).get("folders") or [{}])[0]
+            except (ValueError, IndexError):
+                entry = {}
+            if "busy" not in entry:
+                break
+            time.sleep(0.1)  # the daemon's own pass has the folder
+        return r, entry
+
+    def view(fid):
+        out = json.loads(e.bs("folder", "ls", "--json").stdout).get("folders") or []
+        return next((f for f in out if f["id"] == fid), None)
+
+    def new(fid):
+        r = e.bs("folder", "create", "--project", "od", "--name", fid, "--json", check_rc=False)
+        if r.returncode != 0:
+            raise SystemExit("folder_acceptance: overlay folder %s: rc=%d %s" % (fid, r.returncode, r.stderr[-1500:]))
+        return json.loads(r.stdout)
+
+    def lose(fid):
+        """The folder's store gone, as after a loss of the store: its mount still up, serving nothing."""
+        e.root("rm", "-rf", os.path.join(e.svc, "backend", "folders", fid))
+
+    show = ('cd "$1" && cat new.txt a.txt d/n.txt; test ! -e b.txt && echo b-deleted; stat -c "%a %s" sp; readlink ln; '
+            'getfattr --only-values -n user.k a.txt 2>/dev/null; echo; ls -1')
+    f = new("od1")
+    mnt = f["mount"]
+    w = e.as_agent("sh", "-c", 'cd "$1" && echo n1 > new.txt && echo a1 > a.txt && rm b.txt && echo dn > d/n.txt && '
+                   'truncate -s 5000000 sp && chmod 750 sp && ln -s nowhere ln && '
+                   'python3 -c "import os; os.setxattr(\'a.txt\', \'user.k\', b\'val\')"', "sh", mnt, check_rc=False)
+    want = e.as_agent("sh", "-c", show, "sh", mnt).stdout
+    r1, t1 = tick("od1")
+    r2, t2 = tick("od1")
+    snap = t1.get("snapshot", "")
+    check("overlaydur_tick_snapshots_once", w.returncode == 0 and snap and t2.get("snapshot") == snap and
+          e.as_svc("test", "-d", snap, check_rc=False).returncode == 0,
+          "write=%r first=%r second=%r err=%r" % (w.stderr[-200:], t1, t2, (r1.stderr + r2.stderr)[-700:]))
+    e.as_agent("sh", "-c", 'echo n2 >> "$1/new.txt"', "sh", mnt)
+    r3, t3 = tick("od1")
+    want = e.as_agent("sh", "-c", show, "sh", mnt).stdout
+    check("overlaydur_change_takes_another", t3.get("snapshot") not in ("", None, snap) and "n2" in want and
+          e.as_svc("sh", "-c", 'ls "$(dirname "$1")"', "sh", t3.get("snapshot", "/none")).stdout.split() ==
+          [os.path.basename(t3.get("snapshot", ""))],
+          "entry=%r err=%r" % (t3, r3.stderr[-500:]))
+
+    # The ledger books the snapshot beside the upper.
+    jobs = []
+    for _ in range(100):
+        e.bs("folder", "status", "od1", check_rc=False)  # kicks the pass
+        jobs = [j for j in json.loads(e.bs("status", "-json").stdout).get("space", {}).get("jobs") or []
+                if j["Kind"] == "folder" and j["Key"] == "od1" and j["Basis"] == "folder shadow cap"]
+        if jobs and jobs[0]["Upper"] > 0:
+            break
+        time.sleep(0.1)
+    check("overlaydur_ledger_books_the_snapshot", len(jobs) == 1 and jobs[0]["Upper"] > 0 and jobs[0]["Reserve"] == f["caps"]["max_upper_bytes"],
+          "jobs=%s caps=%s" % (jobs, f.get("caps")))
+
+    # A loss of the folder's store, the restore whole and killed at each point.
+    points = [l.split("\t")[1] for l in sh([e.service_bs, "journal-points"]).stdout.splitlines() if l.startswith("folder-restore\t")]
+    once = os.path.join(e.X, "od-once")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, once)
+    for point in [None] + points:
+        e.as_agent("sh", "-c", 'echo unsaved > "$1/late.txt"', "sh", mnt)
+        lose("od1")
+        killed = True
+        if point:
+            tick("od1", env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=" + point, "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + once))
+            killed = e.root("test", "-e", os.path.join(once, point + ".killed"), check_rc=False).returncode == 0
+        r, t = tick("od1")
+        got = e.as_agent("sh", "-c", show, "sh", mnt, check_rc=False).stdout
+        v = view("od1") or {}
+        views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-od1-")]
+        journal = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "od1.restore"), check_rc=False).returncode == 0
+        check("overlaydur_restore_" + (point or "whole"), killed and got == want and t.get("action") == "restored" and
+              (v.get("restored") or {}).get("lost") and v.get("generation") == "od.1.dir-1" and not v.get("lost") and
+              v.get("state") == "active" and len(views) == 1 and not journal,
+              "killed=%s rc=%d entry=%r views=%s journal=%s state=%s want=%r got=%r err=%r" % (
+                  killed, r.returncode, t, views, journal, v.get("state"), want, got, r.stderr[-900:]))
+        tick("od1")  # the restored upper is snapshotted again
+
+    # The whole store: the base's version comes back from its tar, the folder from its snapshot.
+    e.stop_daemon()
+    e.root("rm", "-rf", os.path.join(e.svc, "backend"))
+    e.start_daemon()
+    v = {}
+    for _ in range(300):
+        v = view("od1") or {}
+        if v.get("state") == "active" and e.as_agent("sh", "-c", show, "sh", mnt, check_rc=False).stdout == want:
+            break
+        time.sleep(0.2)
+    got = e.as_agent("sh", "-c", show, "sh", mnt, check_rc=False).stdout
+    check("overlaydur_store_loss", got == want and v.get("restored") and not v.get("lost"),
+          "state=%s restored=%r lost=%r want=%r got=%r" % (v.get("state"), v.get("restored"), v.get("lost"), want, got))
+
+    # A loss without a snapshot (none taken yet, or gone too): lost, and said so, by this pass or the daemon's.
+    new("od2")
+    lose("od2")
+    e.root("rm", "-rf", e.svc + "/shadow/od/snapshots/od2", e.svc + "/projects/od/snapshots/od2")
+    r, t = tick("od2")
+    v = view("od2") or {}
+    check("overlaydur_no_snapshot_is_lost", (t.get("action") == "lost" or "lost" in t) and "snapshot" in ((v.get("lost") or {}).get("reason") or ""),
+          "entry=%r err=%r" % (t, r.stderr[-500:]))
+    r = e.bs("folder", "release", "od2", check_rc=False)
+    check("overlaydur_lost_folder_releases", r.returncode == 0 and view("od2") is None, r.stderr[-400:])
+
+    # The release: what was written since the last pass is kept too, a directory nobody may enter included.
+    e.as_agent("sh", "-c", 'echo final > "$1/final.txt" && mkdir "$1/shut" && echo in > "$1/shut/in" && chmod 0 "$1/shut"', "sh", mnt)
+    r = e.bs("folder", "release", "od1", check_rc=False)
+    kept = e.root("sh", "-c", 'ls -d "$1"/shadow/od/released/od1.* "$1"/projects/od/released/od1.* 2>/dev/null; true', "sh", e.svc).stdout.split()
+    body = e.root("sh", "-c", 'cat "$1/upper/final.txt" "$1/upper/shut/in" "$1/upper/new.txt" && grep -o \'"generation": "od.1.dir-1"\' "$1/record.json" && '
+                  'stat -c %a "$1/upper/shut"', "sh", (kept or ["/none"])[0], check_rc=False)
+    left = e.root("sh", "-c", 'ls -d "$1"/shadow/od/snapshots/* "$1"/projects/od/snapshots/* 2>/dev/null; true', "sh", e.svc).stdout.split()
+    check("overlaydur_release_keeps_the_final_state", r.returncode == 0 and view("od1") is None and len(kept) == 1 and
+          body.stdout.split() == ["final", "in", "n1", "n2", '"generation":', '"od.1.dir-1"', "0"] and left == [],
+          "rc=%d err=%r kept=%s body=%r %r left=%s" % (r.returncode, r.stderr[-900:], kept, body.stdout, body.stderr[-300:], left))
+
+    # The reaper: an idle folder without work goes, one with work stays mounted.
+    new("od3")
+    f4 = new("od4")
+    e.as_agent("sh", "-c", 'echo work > "$1/w.txt"', "sh", f4["mount"])
+    time.sleep(12)  # idle_reap_hours: 0.003 is 10.8 s
+    since = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@od4.service", check_rc=False).stdout.strip()
+    r3, t3 = tick("od3")
+    r4, t4 = tick("od4")
+    now = e.as_svc("systemctl", "--user", "show", "-P", "MainPID", SVC + "-folder@od4.service", check_rc=False).stdout.strip()
+    check("overlaydur_reaper", (t3.get("reap") == "removed" or view("od3") is None) and "w.txt" in str(t4.get("reap")) and view("od3") is None and
+          (view("od4") or {}).get("state") == "active" and since == now != "0",
+          "empty=%r work=%r pids=%s/%s err=%r" % (t3, t4, since, now, (r3.stderr + r4.stderr)[-700:]))
+
+    # A release under a writer that does not stop: refused with the folder mounted and nothing lost, or
+    # done with everything up to its end; released once the writer is gone, the kept copy is the last state.
+    stop = e.home + "/od-stop"
+    writer = subprocess.Popen(["sudo", "-n", "-u", AGENT, "sh", "-c", 'n=0; until test -e "$2"; do n=$((n+1)); echo $n >> "$1/w.txt"; done',
+                               "sh", f4["mount"], stop], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/")
+    time.sleep(0.5)
+    r = e.bs("folder", "release", "od4", check_rc=False)
+    state = (view("od4") or {}).get("state")
+    e.as_agent("touch", stop)
+    writer.wait()
+    last = e.as_agent("cat", f4["mount"] + "/w.txt", check_rc=False).stdout
+    check("overlaydur_release_under_a_writer", r.returncode != 0 and "something still writes to it" in r.stderr and state == "active" and
+          last.count("\n") > 10, "rc=%d state=%s lines=%d err=%r" % (r.returncode, state, last.count("\n"), r.stderr[-500:]))
+    r = e.bs("folder", "release", "od4", check_rc=False)
+    kept = e.root("sh", "-c", 'cat "$1"/shadow/od/released/od4.*/upper/w.txt "$1"/projects/od/released/od4.*/upper/w.txt 2>/dev/null; true', "sh", e.svc).stdout
+    check("overlaydur_release_after_the_writer", r.returncode == 0 and kept == last and last != "",
+          "rc=%d kept=%d last=%d err=%r" % (r.returncode, len(kept), len(last), r.stderr[-400:]))
+
+    # The purge of the base takes what the releases kept.
+    d = e.as_svc(e.service_bs, "down", "-config", e.config, "-project", "od", "-purge", check_rc=False)
+    left = e.root("sh", "-c", 'ls -d "$1"/shadow/od "$1"/projects/od 2>/dev/null; true', "sh", e.svc).stdout.split()
+    check("overlaydur_purge_takes_the_kept_ones", d.returncode == 0 and left == [],
+          "purge=%d left=%s err=%r" % (d.returncode, left, d.stderr[-700:]))
+
+
 def overlay(e):
     """An overlay base from any directory (OVERLAY-DESIGN O3), through the control socket.
 
@@ -1514,37 +1710,17 @@ def overlay(e):
     folder was created on) and collects the rest; a store loss restores the referenced versions from
     their tars. The folder half: a folder on version 1 pins it, keeps its bytes across the import of
     version 2 and across a store loss, and the sweep protects the pinned version until the folder is
-    released, when the versions it held become collectable. What is promised is the BASE's recovery:
-    an overlay folder's own upper has no durability until #116 (OVERLAY-DESIGN rule 4), so a folder
-    marked lost is not one whose writes are restored.
+    released, when the versions it held become collectable. The folder's own upper is
+    overlay_durability's.
     """
     src = e.home + "/ov-src"
     e.as_agent("sh", "-c", 'mkdir -p "$1/d" && printf "a0\n" > "$1/a.txt" && printf "b0\n" > "$1/b.txt" '
                '&& printf "dx\n" > "$1/d/x.txt"', "sh", src)
 
-    # The tar and its project file are read by the service, so they are made in a directory it can
-    # read (the agent's home is not), and up runs as the service user with -config: the descriptor
-    # form of the request, which the user program's `up` (cmd/workspace) does not carry yet.
-    work = os.path.join(e.X, "ov-work")
-    e.root("install", "-d", "-m", "0755", "-o", SVC, "-g", SVC, work)
+    work = overlay_work(e)
 
     def send(tag, source=None, env=(), name="ov"):
-        """Tar the tree and send it: the project file on 3, the tar on 4, both declared. The
-        descriptors are opened by the service user's own shell (sudo closes inherited ones), so the
-        numbers the flags carry are 3 and 4. ENV, when given, is the operator's own environment
-        (the kill hooks of the test build)."""
-        source = source or src
-        tar, spec = os.path.join(work, tag + ".tar"), os.path.join(work, tag + ".yml")
-        e.root("tar", "-c", "-f", tar, "-C", source, ".")
-        e.root("chown", "%s:%s" % (SVC, SVC), tar)
-        size = e.as_svc("stat", "-c", "%s", tar).stdout.strip()
-        sha = e.as_svc("sha256sum", tar).stdout.split()[0]
-        e.as_svc("sh", "-c", '''printf "version: 1\nproject: %s\npath: " "$2" > "$1"; printf "%s\n" "$3" >> "$1"''',
-                 "sh", spec, name, e.bp + "/" + name)
-        return e.as_svc("env", *env, "sh", "-c",
-                        'exec 3<"$1" 4<"$2"; exec "$3" up -config "$4" -file-fd 3 '
-                        '-kind overlay -tar-fd 4 -tar-bytes "$5" -tar-sha256 "$6"',
-                        "sh", spec, tar, e.service_bs, e.config, size, sha, check_rc=False)
+        return overlay_send(e, tag, source or src, env=env, name=name)
 
     def versions(name="ov"):
         r = e.as_svc("cat", e.svc + "/projects/" + name + ".overlay/versions.json", check_rc=False)
@@ -1602,8 +1778,8 @@ def overlay(e):
         return e.as_agent("sh", "-c", manifest_script, "sh", path, check_rc=False).stdout
 
     # A folder on version 1 pins it: its record names the version and its view is that version's
-    # tree. Overlay folders have no durability until #116 (OVERLAY-DESIGN rule 4) - what is checked
-    # below is the BASE's recovery and the version's protection, never an unsaved upper.
+    # tree. What is checked below is the BASE's recovery and the version's protection; the folder's
+    # upper is overlay_durability's.
     created = e.bs("folder", "create", "--project", "ov", "--json", check_rc=False)
     try:
         pin = json.loads(created.stdout)
@@ -1786,7 +1962,7 @@ def main():
     # root -- a shared one means a stale daemon, a leftover unit and a teardown that cannot
     # remove another uid's files (measured: the SIGN run of b6_lifecycle_table).
     a.add_argument("--root", default="/dev/shm/folder-all/acc-%d" % os.getpid())
-    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace", "overlay"))
+    a.add_argument("--only", choices=("s1", "s2", "kill", "s4", "restart", "keep", "s5", "reap", "safepath", "restorekill", "b6life", "purgerace", "overlay", "overlaydur"))
     # b6life: where the union of its pictures is written (integration_test.py:b6_lifecycle_table reads it).
     a.add_argument("--picture-out", default="")
     # S4: flatten a chain of this many layers (the landing of k+2 flattens k+1's chain at 2).
@@ -1847,6 +2023,8 @@ def main():
             b6life(e)
         if a.only == "overlay":
             overlay(e)
+        if a.only == "overlaydur":
+            overlay_durability(e)
     finally:
         if not a.keep:
             e.teardown()

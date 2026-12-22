@@ -93,7 +93,7 @@ func journalPoints() []journalPoint {
 	// A folder's restore after a store loss (folder_shadow.go
 	// folderRestoreLost): journal <state>/folders/<id>.restore; the folder
 	// pass and folderRecover run it again, or finish it once recorded.
-	add("folder-restore", envKill, []string{"folder_shadow.go:folderRestoreLost"}, "folder-restore-journaled", "folder-restore-view", "folder-restore-recorded")
+	add("folder-restore", envKill, []string{"folder_shadow.go:folderRestoreLost", "overlay_snapshot.go:overlayRestoreLost"}, "folder-restore-journaled", "folder-restore-view", "folder-restore-recorded")
 	// A verification folder (forkmount.go, design S4): a build killed at
 	// each point leaves no daemon and no mount (they die with its PID
 	// namespace); the active snapshot goes by the next sweep once the build's
