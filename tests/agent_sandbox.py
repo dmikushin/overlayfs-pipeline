@@ -73,8 +73,9 @@ def plan(folder, client=None):
     """The binds, read-only binds and symlinks of the folder's sandbox."""
     path = folder["path_in_container"]
     steps = [("ro-bind", "/usr", "/usr"), ("ro-bind", "/etc", "/etc")]
-    for name, target in (("/bin", "usr/bin"), ("/sbin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")):
-        steps.append(("symlink", target, name))
+    # The host's own links into /usr: Debian's /lib64 is usr/lib64 (the ELF interpreter), Arch's is usr/lib.
+    for name in ("/bin", "/sbin", "/lib", "/lib64"):
+        steps.append(("symlink", os.readlink(name), name))
     steps.append(("bind", folder["bind"]["source"], os.path.dirname(path)))
     repo = folder["repo"]
     steps.append(("bind", folder["repo_bind"]["source"], folder["repo_bind"]["target"]))

@@ -20,13 +20,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))   # holds agent_sandbox.py, th
 # read-only /usr), print its pid there (1 or 2:
 # bwrap's own init may be pid 1).
 CHILD = r"""
+import os
 import sys
 sys.path.insert(0, sys.argv[1])
 import agent_sandbox
 bwrap = agent_sandbox.import_bwrap(sys.argv[2], debug=True)
 o = bwrap.Options()
 o.ro_bind("/usr", "/usr", True)
-for name, target in (("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")):
+for name, target in ((n, os.readlink(n)) for n in ("/bin", "/lib", "/lib64")):
     o.symlink(target, name)
 o.proc("/proc")
 o.dev("/dev")

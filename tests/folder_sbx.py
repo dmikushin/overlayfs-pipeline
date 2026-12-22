@@ -21,8 +21,9 @@ def main(argv):
     o = bwrap.Options()
     for p in ("/usr", "/etc"):
         o.ro_bind(p, p, True)
-    for name, target in (("/bin", "usr/bin"), ("/sbin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib")):
-        o.symlink(target, name)
+    # The host's own links into /usr: Debian's /lib64 is usr/lib64 (the ELF interpreter), Arch's is usr/lib.
+    for name in ("/bin", "/sbin", "/lib", "/lib64"):
+        o.symlink(os.readlink(name), name)
     o.proc("/proc")
     o.dev("/dev")
     o.tmpfs("/tmp")
