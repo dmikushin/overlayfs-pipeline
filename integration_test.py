@@ -926,12 +926,14 @@ def install_ships_fork_fuse(tmp):
         # The calling user's cmake and ninja, as install.sh documents (PATH): the harness runs with a bare PATH
         # (ienv), so the system's tools are named here.
         r = subprocess.run([here / 'install.sh', prefix], text=True, capture_output=True, env=ienv)
-        if r.returncode != 0:
-            # The release needs the submodules' toolchains (cmake, ninja); a host without them cannot
-            # build it, and the scenario says what was not shown instead of failing on the environment.
-            print(f'SKIP: install_ships_fork_fuse: install.sh of this tree did not build a release here: '
-                  f'{[l for l in r.stderr.splitlines() if l.startswith("install:")][-1:]}', flush=True)
+        missing = [tool for tool in ('cmake', 'ninja') if not shutil.which(tool, path=ienv['PATH'])]
+        if r.returncode != 0 and missing:
+            # The release needs the submodules' build tools; a host without them cannot build it, and the
+            # scenario says what was not shown instead of failing on the environment. With the tools there,
+            # a failed build is a failure: a SKIP here once hid that the fork did not compile at all.
+            print(f'SKIP: install_ships_fork_fuse: no {" and ".join(missing)} on {ienv["PATH"]}, no release was built', flush=True)
             return
+        assert r.returncode == 0, (r.returncode, [l for l in r.stderr.splitlines() if l.startswith('install:')][-1:], r.stdout[-1500:])
         # The last line: install.sh's build prints to stdout too (cmake, ninja).
         release = Path(r.stdout.splitlines()[-1].strip()).parent
         fuse = release / 'bin' / 'fuse-overlayfs'
