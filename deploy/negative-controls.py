@@ -88,8 +88,8 @@ MUTANTS = {
     # Round 13.
     'sighup_kills_daemon': ('daemon.go', 'signal.Notify(signals, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', 'signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT, syscall.SIGUSR2)', ['review_p4_daemon_signals']),
     'daemon_stop_unlogged': ('daemon.go', '\t\t\tlogger.Info("daemon stopped")\n', '', ['review_p4_daemon_signals']),
-    'streams_read_under_lock': ('git_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
-                                '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t}',
+    'streams_read_under_lock': ('git_source.go', '\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tdefer modules.Close()\n\t}\n\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()',
+                                '\tlock, err := upLock(cfg, spec.Project, "bringing up")\n\tif err != nil {\n\t\treturn err\n\t}\n\tdefer lock.Close()\n\tif modulesFD >= 0 {\n\t\tif modules, err = spool(cfg, modulesFD, "modules"); err != nil {\n\t\t\treturn err\n\t\t}\n\t\tdefer modules.Close()\n\t}',
                                 ['review_s4_slow_modules_stream']),
     'client_flags_changed': ('modules.go', '\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', '\t_ = unix.SetNonblock(fd, true)\n\tbuf := make([]byte, 1<<20)\n\tvar total int64\n\tfor {\n\t\tfds :=', ['review_x20_client_flags']),
     'seed_not_leased': ('git_source.go', 'if lease, err = acquireLease(cfg, probe.prefix(epoch)+current, unix.LOCK_SH); err != nil {',
@@ -113,7 +113,7 @@ MUTANTS = {
     'p2_queue_after_close': ('ops.go', "	if w.closed {\n		return\n	}\n", "", ['go:TestAsyncWriterWriteAfterFlush']),
     # R7 restart policy (owner's ruling 2026-12-08).
     'rp_no_recovery': ('daemon.go', "	if err := recoverStore(cfg); err != nil {", "	if err := error(nil); err != nil {", ['review_r7_recovery_kill_points']),
-    'rpx_up_waits': ('project.go', "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, 0, \"project \"+name)", "	file, err := lockFile(cfg, \"project-\"+name+\".up.lock\", unix.LOCK_EX, cfg.lockWait(), \"project \"+name)", ['review_r7_up_exclusive']),
+    'rpx_up_waits': ('project.go', '\treturn upLockWithin(cfg, name, what, 0)\n', '\treturn upLockWithin(cfg, name, what, cfg.lockWait())\n', ['review_r7_up_exclusive']),
     'rpx_ps_no_activity': ('project.go', "	return fmt.Sprintf(\"%s, pid %d, since %s\", held.What, held.PID, held.Since)", "	return \"\"", ['review_r7_up_exclusive']),
     'rpx_stale_lease_kept': ('storeloss.go', "	dropStaleLeases(ctx, cfg)\n", "", ['review_r7_up_exclusive']),
     # Hygiene slice: no test hooks in a release, a verified release at start, loud selftest prerequisites.
