@@ -9,7 +9,7 @@ later with the same text can neither be left unguarded nor silently take the
 mutant's place),
 built, and run with integration_test.py -k on the named scenarios. A control
 holds when at least one of its scenarios FAILS at its own assertions. Mutants
-run in parallel. A mutated tree that does not compile proves nothing: the
+run in parallel (--jobs N at once, default all). A mutated tree that does not compile proves nothing: the
 mutant is ERROR with the compiler's first lines, never HOLDS or NOT SHOWN, and
 the run continues with the other mutants. The Go unit tests (go:TestName) run
 from a test binary compiled before any scenario, so a compile (or vet) failure
@@ -510,6 +510,8 @@ def main():
                                              'scenario guarding it fails. Without NAME every mutant runs.')
     ap.add_argument('workdir', type=Path, nargs='?', help='each mutant is unpacked into WORKDIR/<name> and built there')
     ap.add_argument('names', nargs='*', metavar='NAME', help='mutants to run (default: all, see --list)')
+    ap.add_argument('--jobs', type=int, metavar='N',
+                    help='mutants to run at once (default: all of them, which needs a large host)')
     ap.add_argument('--list', action='store_true', help='list the mutant names and their scenarios, run nothing')
     ap.add_argument('--selftest', action='store_true',
                     help='on a temporary WORKDIR, prove a mutant whose tree does not compile is ERROR, then exit')
@@ -520,6 +522,8 @@ def main():
         return 0
     if args.selftest:
         return selftest()
+    if args.jobs is not None and args.jobs < 1:
+        ap.error('--jobs must be at least 1')
     if args.workdir is None:
         ap.error('WORKDIR is required (each mutant is unpacked into WORKDIR/<name> and built there)')
     unknown = [n for n in args.names if n not in MUTANTS]
@@ -530,7 +534,7 @@ def main():
     src = Path(__file__).resolve().parent.parent
     work.mkdir(parents=True, exist_ok=True)
     names = [n for n in names if n != NOOP_CONTROL]
-    with concurrent.futures.ThreadPoolExecutor(len(names) + 1) as pool:
+    with concurrent.futures.ThreadPoolExecutor(args.jobs or len(names) + 1) as pool:
         results = list(pool.map(lambda n: run(n, work, src, None), [NOOP_CONTROL] + names))
     (_, noop_verdict, noop_detail), results = results[0], results[1:]
     for name, verdict, detail in results:
