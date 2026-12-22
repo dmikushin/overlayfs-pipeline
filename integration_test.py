@@ -1708,10 +1708,13 @@ def engine_has_no_project_identifiers(tmp):
 # cmd/ holds the two main packages, each a few lines); a *.go file anywhere
 # else (the root included) is a layout violation.
 ROOT_ENTRIES = {'.gitignore', '.gitmodules', 'README.md', 'WORKSPACE-SPEC.md', 'cmd', 'examples', 'go.mod', 'go.sum', 'install.sh', 'integration_test.py',
-                'deploy', 'internal', 'skills', 'tests', 'third_party'}
+                'cpp', 'deploy', 'internal', 'skills', 'tests', 'third_party'}
 GO_PACKAGE_DIR = 'internal/engine'  # the only directory allowed to hold Go library sources
 # The two programs are each one file that calls the engine: they hold no logic to drift.
 GO_MAIN_SOURCES = ('cmd/workspaced/main.go', 'cmd/workspace/main.go')
+# The C++ port is compared with the Go engine by recorders and probes written in Go. They are test material: only the
+# two test directories may hold them, and no program of a release is built from them (install.sh builds GO_MAIN_SOURCES).
+GO_TEST_DIRS = ('tests/', 'cpp/tests/')
 README_SECTIONS = ('What it is', 'Architecture', 'Install', 'Quick start', 'Project file reference', 'Operations',
                    'Limits and threat model', 'Development', 'Repository layout')
 
@@ -1728,7 +1731,7 @@ def layout_problems(here):
         if top not in ROOT_ENTRIES:
             problems.append(f'unexpected root entry {top}')
     for n in present:
-        if not n.endswith('.go') or n.startswith(GO_PACKAGE_DIR + '/') or n in GO_MAIN_SOURCES:
+        if not n.endswith('.go') or n.startswith((GO_PACKAGE_DIR + '/', *GO_TEST_DIRS)) or n in GO_MAIN_SOURCES:
             continue
         problems.append(f'Go source outside {GO_PACKAGE_DIR}/ (or {", ".join(GO_MAIN_SOURCES)}): {n}')
     for n in tracked:
@@ -1775,6 +1778,8 @@ def repo_layout(tmp):
     (clone / 'internal' / 'helper').mkdir()
     (clone / 'internal' / 'helper' / 'x.go').write_text('package helper\n')
     cases.append(('Go source in another internal subdirectory', 'internal/helper/x.go'))
+    (clone / 'cpp' / 'core' / 'x.go').write_text('package core\n')
+    cases.append(('Go source in the C++ port outside its tests', 'cpp/core/x.go'))
     (clone / 'review').mkdir()
     (clone / 'review' / 'r.md').write_text('review\n')
     git('add', '-f', 'review/r.md')
@@ -2256,9 +2261,10 @@ def _py_sites(path, visit):
 
 
 def _go_sites(pattern):
-    """(file:func, match) for every match of PATTERN in the engine's Go sources (not tests)."""
+    """(file:func, match) for every match of PATTERN in the engine's Go sources: internal/ and cmd/, which repo_layout
+    makes the only places for them besides the recorders under the test directories (GO_TEST_DIRS)."""
     out = []
-    for go in sorted(HERE.rglob('*.go')):
+    for go in sorted(p for top in ('cmd', 'internal') for p in (HERE / top).rglob('*.go')):
         if go.name.endswith('_test.go'):
             continue
         func = ''
@@ -2532,13 +2538,13 @@ def review_readonly_plugin_hang(tmp):
                         c2.kill()
                         c2.wait()
                 raise AssertionError(f'{argv} blocked on a hung plugin beyond 20 s')
-            assert c.returncode != 0 and 'plugin unresponsive: Walk timed out after 3 s' in err, (argv, c.returncode, err[-300:])
+            assert c.returncode != 0 and 'plugin unresponsive: Stat timed out after 3 s' in err, (argv, c.returncode, err[-300:])
         took = time.monotonic() - t0
         # readonly_plugin_timeout=3 is the bound; the window is relative to
         # it, not absolute (host load can stretch any wall-clock number).
         assert 3 <= took < 3 * 3, took
     good(f.d.client('status', timeout=10))
-    print(f'PASS: status, list and ps end in {took:.1f} s naming the hung plugin Walk; logs and config answer', flush=True)
+    print(f'PASS: status, list and ps end in {took:.1f} s naming the hung plugin Stat; logs and config answer', flush=True)
     f.d.stop()
 
 

@@ -95,7 +95,7 @@ ws::WorkspaceRecord golden_record() {
     rec.unit = unit_of("corpus");
     rec.control_socket = "/run/corpus/control.sock";
     rec.attachments.push_back({"git", "demo", "/workspace", "fj"});
-    rec.caches.push_back({"ccache", "/cache", "/run/corpus/ccache.sock"});
+    rec.caches.push_back({"objects", "/cache", "/run/corpus/objects.sock"});
     return rec;
 }
 

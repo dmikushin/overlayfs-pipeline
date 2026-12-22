@@ -18,9 +18,9 @@
  ],
  "caches": [
   {
-   "cache": "ccache",
+   "cache": "objects",
    "target": "/cache",
-   "socket": "/run/corpus/ccache.sock"
+   "socket": "/run/corpus/objects.sock"
   }
  ],
  "control_socket": "/run/corpus/control.sock"

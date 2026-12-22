@@ -134,7 +134,7 @@ MUTANTS = {
     'te_git_inline': ('modules.go', '\t\t\t\tgit := exec.Command("git", args...)\n\t\t\t\tgit.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // see TestSpawnsLeadSessions\n\t\t\t\tif out, err := git.CombinedOutput(); err != nil {', '\t\t\t\tif out, err := exec.Command("git", args...).CombinedOutput(); err != nil {', ['go:TestSpawnsLeadSessions']),
     'te_session_helper_no_setsid': ('ops.go', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}', '\tcmd := exec.Command(name, args...)\n\tcmd.SysProcAttr = &syscall.SysProcAttr{}', ['go:TestSpawnsLeadSessions']),
     'te_gate_attr_not_copied': ('main.go', '\tgated.SysProcAttr, gated.Dir, gated.ExtraFiles = cmd.SysProcAttr, cmd.Dir, []*os.File{gateR}', '\tgated.Dir, gated.ExtraFiles = cmd.Dir, []*os.File{gateR}', ['go:TestSpawnsLeadSessions']),
-    'readonly_no_plugin_deadline': ('main.go', '\tctx, cancel := context.WithTimeout(ctx, r.timeout)\n', '\tctx, cancel := context.WithCancel(ctx)\n', ['review_readonly_plugin_hang']),
+    'readonly_no_plugin_deadline': ('main.go', '\tprobeCtx, cancel := context.WithTimeout(context.Background(), cfg.readonlyPluginTimeout())\n', '\tprobeCtx, cancel := context.WithCancel(context.Background())\n', ['review_readonly_plugin_hang']),
     'readonly_timeout_not_configurable': ('config.go', '\treturn time.Duration(c.ReadonlyPluginTimeoutSeconds) * time.Second\n', '\treturn 10 * time.Second\n', ['review_readonly_plugin_hang']),
     # Review G-2: hung filesystem calls are bounded and coalesced per operation.
     # slice-hygiene3 review H11: the fsguard of a read-only command is the fs-read helper's timeout (fsread.go).

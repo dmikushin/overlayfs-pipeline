@@ -128,7 +128,7 @@ func corpusWorkspaceRecord(t *testing.T, cfg *Config) []formatRecord {
 		Unit:          workspaceUnit("corpus"),
 		ControlSocket: "/run/corpus/control.sock",
 		Attachments:   []workspaceAttachment{{Kind: "git", Git: "demo", Target: "/workspace", Folder: "fj"}},
-		Caches:        []workspaceCache{{Cache: "ccache", Target: "/cache", Socket: "/run/corpus/ccache.sock"}},
+		Caches:        []workspaceCache{{Cache: "objects", Target: "/cache", Socket: "/run/corpus/objects.sock"}},
 	}
 	if err := saveWorkspaceRecord(r); err != nil {
 		t.Fatal(err)

@@ -199,6 +199,7 @@ See [Build and test](skills/overlayfs-pipeline/SKILL.md#build-and-test) and
 |---|---|
 | `cmd/workspaced/`, `cmd/workspace/` | the two programs: the daemon and the service-side commands; the user program |
 | `internal/engine/` | the engine as a library: snapshots, admission, maintenance, the Git base, the workspace commands |
+| `cpp/` | the C++ port of the engine and its tests; `cpp/tests/` and `tests/` also hold the Go recorders that produce its expected values |
 | `deploy/` | `provision.sh`, the systemd unit, the release helpers, the fuse-overlayfs build, the isolation self-test |
 | `examples/` | runnable containers over one or two Git bases, with a shared cache |
 | `tests/` | acceptance harnesses, fixtures, the R4/B6 lists, the mutation drivers |
