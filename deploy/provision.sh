@@ -2,7 +2,8 @@
 # provision.sh [options] -- create (idempotently) the system user and group,
 # directories, config, store quota and systemd unit of an overlayfs-pipeline
 # service. Run as a user with sudo; every privileged step runs through
-# /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin.
+# /usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin (Debian keeps
+# useradd and setquota in /usr/sbin; on Arch it is a link to /usr/bin).
 #
 #   -n NAME     user, group, unit and directory name (default overlayfs-pipeline)
 #   -c USER     client user added to the group NAME (repeatable; default: none)
@@ -11,7 +12,8 @@
 #               (default /dev/shm; created root:root 0755 when missing)
 #   -p PREFIX   release prefix with a `current` link (default /opt/NAME; see install.sh)
 #   -w DIR      directory under which project files may put their path
-#               (path:; repeatable; on an existing config it replaces project_paths)
+#               (path:; repeatable; on an existing config it replaces project_paths);
+#               the service creates its build paths there, so its user must be able to
 #   -N          do not enable and start the unit
 #
 # Layout:
@@ -29,7 +31,9 @@
 #                                            the unit creates /run/NAME-folders 0711)
 #   /var/lib/systemd/linger/NAME             the user's manager lingers (folder units)
 # A client's existing processes get the new group only with a new login
-# session (or `sudo -u USER ...`, which initialises the groups again).
+# session (or `sudo -u USER ...`, which initialises the groups again). The
+# client's systemd user manager, which runs the containers' units, outlives
+# logins: it gets the group when user@UID.service is started again.
 set -euo pipefail
 
 say() { printf 'provision: %s\n' "$*" >&2; }
@@ -41,7 +45,7 @@ while getopts n:c:q:p:w:s:N opt; do
         c) clients+=("$OPTARG") ;;
         q) quota=$OPTARG ;;
         p) prefix=$OPTARG ;;
-        w) paths+=(-project-path "$OPTARG") ;;
+        w) paths+=("$OPTARG") ;;
         s) storeroot=$OPTARG ;;
         N) start="" ;;
         *) say "usage: provision.sh [-n NAME] [-c USER]... -q KIB [-p PREFIX] [-w PATH]... [-s STORE] [-N]"; exit 2 ;;
@@ -59,7 +63,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Every privileged step runs as root with an empty environment and the
 # system's PATH only: sudo here keeps the caller's PATH, so a relative tool
 # name would resolve through directories the caller can write.
-S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root)
+S=(/usr/bin/sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin HOME=/root)
 as_user() { local user=$1; shift; /usr/bin/sudo -n -u "$user" /usr/bin/env -i PATH=/usr/bin:/bin "$@"; }
 
 # The filesystem that will hold the store (STORE itself may not exist yet:
@@ -86,9 +90,16 @@ if [[ ,$mountopts, != *,usrquota,* ]]; then
     exit 1
 fi
 
+# The service mounts agent folders with allow_other (their users are not the
+# service's), which fusermount3 refuses a non-root user without this line.
+if ! "${S[@]}" grep -Eqs '^[[:space:]]*user_allow_other[[:space:]]*$' /etc/fuse.conf; then
+    say "/etc/fuse.conf does not set user_allow_other: fusermount3 would refuse the service's folder mounts (option allow_other) and every \`workspace up\` would fail; add the line user_allow_other to it, then run provision.sh again"
+    exit 1
+fi
+
 getent group "$name" >/dev/null || { "${S[@]}" groupadd --system "$name"; say "group $name created"; }
 if ! id -u "$name" >/dev/null 2>&1; then
-    "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/bin/nologin "$name"
+    "${S[@]}" useradd --system --gid "$name" --home-dir "$home" --no-create-home --shell /usr/sbin/nologin "$name"
     say "user $name created"
 fi
 # Agent folders run in units of the service user's own systemd user manager
@@ -97,10 +108,19 @@ fi
 "${S[@]}" loginctl enable-linger "$name"
 linger=$("${S[@]}" loginctl show-user "$name" -P Linger 2>/dev/null || true)
 [[ $linger == yes ]] || { say "error: loginctl enable-linger $name did not take effect (Linger=${linger:-unknown}); folders need the user's manager"; exit 1; }
+# The daemon reaches that manager through its user bus (hostCtl in folder.go:
+# from a request's PID namespace the manager's private socket refuses it).
+# Without a bus the unit starts and every `workspace up` fails.
+uid=$(id -u "$name")
+"${S[@]}" systemctl start "user@$uid.service"
+"${S[@]}" test -S "/run/user/$uid/bus" || {
+    say "error: the systemd user manager of $name (user@$uid.service) has no user bus /run/user/$uid/bus, so the service could mount no folder; install the bus's user units (Debian: the package dbus-user-session), run systemctl restart user@$uid.service, then provision.sh again"
+    exit 1
+}
 for client in "${clients[@]}"; do
     if ! id -nG "$client" | tr ' ' '\n' | grep -qx "$name"; then
         "${S[@]}" usermod -aG "$name" "$client"
-        say "$client added to group $name (new login sessions get it)"
+        say "$client added to group $name (new login sessions get it; its containers need systemctl restart user@$(id -u "$client").service too, which stops everything in that user manager)"
     fi
 done
 
@@ -112,9 +132,8 @@ done
 "${S[@]}" install -d -m 0750 -o "$name" -g "$name" "$home/projects" "$home/log"
 "${S[@]}" install -d -m 0700 -o "$name" -g "$name" "$home/private" "$store" "$store/view"
 config=$home/config.json
+config_before=$("${S[@]}" sha256sum "$config" 2>/dev/null || true)
 if "${S[@]}" test -e "$config"; then
-    # An existing config gets the configured quota (B9; configs from before
-    # quota_bytes have none), everything else kept.
     # An existing config gets the configured quota (B9; configs from before
     # quota_bytes have none) and, when -w is given, its project_paths: the flag
     # used to reach only `init`, so a re-provision dropped it in silence and
@@ -141,10 +160,12 @@ if ! "${S[@]}" test -e "$config"; then
     # init runs as the service user (it creates the private directories);
     # root then installs its config where only root can write.
     draft=$home/private/.config-draft.json
+    init_paths=()
+    for path in "${paths[@]}"; do init_paths+=(-project-path "$path"); done
     "${S[@]}" rm -f "$draft"
     as_user "$name" "$bin" init -config "$draft" -root "$store/backend" -socket "$home/private/run/plugin.sock" \
         -state "$home/private/state" -view "$store/view" -log-file "$home/log/audit.jsonl" \
-        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${paths[@]}" >/dev/null
+        -projects "$home/projects" -control "/run/$name/control.sock" -user-quota required -quota-bytes $((quota * 1024)) "${init_paths[@]}" >/dev/null
     "${S[@]}" install -m 0640 -o root -g "$name" "$draft" "$config"
     "${S[@]}" rm -f "$draft"
     say "config $config created"
@@ -202,6 +223,15 @@ if [[ $("${S[@]}" cat "$unit" 2>/dev/null || true) != "$rendered" ]]; then
     say "unit $unit written"
 fi
 if [[ -n $start ]]; then
+    # A running daemon read the config at its start, while each request's
+    # process reads the file: until a restart the two disagree (the daemon
+    # skipped projects under a new project_paths). A reload is no way out: the
+    # handover does nothing when the daemon already runs `current`. The restart
+    # cuts requests in flight, so it is the operator's.
+    if [[ -n $config_before && $config_before != "$("${S[@]}" sha256sum "$config")" ]] &&
+        "${S[@]}" systemctl is-active --quiet "$name.service"; then
+        say "$config changed, and the running daemon still uses the old one: run systemctl restart $name.service (it cuts requests in flight)"
+    fi
     "${S[@]}" systemctl enable --now "$name.service" >/dev/null 2>&1 || { "${S[@]}" systemctl status --no-pager "$name.service" >&2 || true; say "systemctl enable --now $name.service failed (status above)"; exit 1; }
     # The unit's ExecStartPost waits for the control socket; it is checked
     # here too (with Type=simple alone a client 8 ms early found no socket).
