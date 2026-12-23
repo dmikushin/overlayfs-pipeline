@@ -8,8 +8,11 @@
 #include "core/folder_fuse.hpp"
 #include "core/folder_repo.hpp"
 #include "core/folder_tick.hpp"
+#include "core/folder_shadow.hpp"
 #include "core/overlay_folder.hpp"
+#include "core/overlay_snapshot.hpp"
 #include "core/reaper.hpp"
+#include "core/snapstore.hpp"
 #include "core/sysx.hpp"
 
 #include "support.hpp"
@@ -234,31 +237,54 @@ TEST(OverlayFolder, StampIsTheUpperOnly) {
     EXPECT_GT(again, first) << first << " then " << again;
 }
 
-TEST(OverlayFolder, TickOfALostStoreIsNeitherRestoredNorLost) {
+// A folder whose store went before its first snapshot is marked lost, also when
+// a killed restore is pending: every later pass says lost, not busy.
+TEST(OverlayFolder, ALostStoreWithoutASnapshotIsLostAndNotBusy) {
     ws::test::TempDir dir;
     const ws::Layout layout = layout_of(dir.path());
     ws::LifecycleWorld world = world_of(layout);
     ws::FolderRecord record = overlay_record(layout.root + "/folders/o");
     record.lowers = {layout.root + "/versions/p/1"};
+    record.pending = ws::FolderPending{};
+    record.pending->op = "restore";
+    record.pending->dir = dir.path() + "/gone";
     std::filesystem::create_directories(record.lowers[0]);
-    ASSERT_TRUE(ws::save_folder(layout, record)) << "save";
-    const ws::FolderRecord before = record;
-    auto entry = ws::folder_tick_one(world, "o", 24, 0);
-    ASSERT_TRUE(entry) << entry.error().to_string();
-    EXPECT_TRUE(entry->present);
-    EXPECT_EQ(entry->text.count("restored"), 0u);
-    EXPECT_EQ(entry->text.count("lost"), 0u);
-    EXPECT_FALSE(entry->has_restored);
-    EXPECT_FALSE(entry->has_lost);
-    EXPECT_EQ(entry->text["kind"], "overlay");
-    EXPECT_EQ(entry->text["restore"].find("deferred:"), 0u) << entry->text["restore"];
-    EXPECT_NE(entry->text["restore"].find("O4"), std::string::npos);
-    auto after = ws::load_folder(layout, "o");
-    ASSERT_TRUE(after);
-    EXPECT_FALSE(after->lost);
-    EXPECT_FALSE(after->restored);
-    EXPECT_EQ(after->generation, before.generation);
-    EXPECT_FALSE(after->git);
+    ASSERT_TRUE(ws::save_folder(layout, record));
+    ASSERT_TRUE(ws::write_folder_restore_journal(layout, "o", {"its upper is gone", std::nullopt}));
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        auto entry = ws::folder_tick_one(world, "o", 24, 0);
+        ASSERT_TRUE(entry) << entry.error().to_string();
+        EXPECT_EQ(entry->text.count("busy"), 0u);
+        auto after = ws::load_folder(layout, "o");
+        ASSERT_TRUE(after);
+        ASSERT_TRUE(after->lost);
+        EXPECT_EQ(after->lost->reason, "no snapshot of its upper was taken before the loss");
+        EXPECT_FALSE(after->pending);
+        EXPECT_EQ(after->generation, record.generation);
+        EXPECT_FALSE(std::filesystem::exists(record.store));
+    }
+}
+
+// The daemon's pass measures every upper; std::filesystem's recursive iterator
+// threw at a directory of mode 000 and took the daemon down.
+TEST(OverlayFolder, ADirectoryNobodyMayEnterIsMeasuredReadAndRemoved) {
+    ws::test::TempDir dir;
+    ws::FolderRecord record = overlay_record(dir.path() + "/store");
+    record.lowers = {dir.path() + "/lower"};
+    std::filesystem::create_directories(record.lowers[0]);
+    const std::string upper = record.store + "/upper";
+    write_file(upper + "/shut/in", "in\n");
+    write_file(upper + "/z", std::string(8192, 'z'));
+    ASSERT_EQ(::chmod((upper + "/shut").c_str(), 0), 0);
+    EXPECT_GE(ws::dir_bytes(upper), 8192u);
+    EXPECT_NE(ws::overlay_stamp(record), 0);
+    auto work = ws::overlay_work(record);
+    ASSERT_TRUE(work) << ws::go_error_text(work.error());
+    EXPECT_EQ(*work, (std::vector<std::string>{"shut/", "z"}));
+    EXPECT_TRUE(ws::overlay_upper_state(upper));
+    ASSERT_TRUE(ws::remove_client_tree(record.store));
+    EXPECT_FALSE(std::filesystem::exists(record.store));
 }
 
 TEST(OverlayFolder, AgentGitRequestsAreRefusedByKind) {
@@ -509,7 +535,10 @@ TEST(FolderTick, DecisionsMatchGoOnTheSameClock) {
     ASSERT_TRUE(ws::save_folder(layout, overlay));
     auto overlay_idle = ws::folder_tick_one(world, "o", hours, idle_now);
     ASSERT_TRUE(overlay_idle) << overlay_idle.error().to_string();
-    EXPECT_FALSE(overlay_idle->present) << "an overlay folder with a store is not reaped (7ea5363)";
+    // Nobody serves it, so its snapshot fails; the reaper needs none and reads the upper.
+    EXPECT_TRUE(overlay_idle->present);
+    EXPECT_NE(overlay_idle->text["snapshot_error"], "");
+    EXPECT_EQ(overlay_idle->text["reap"], "kept: its upper holds changes: f");
     auto still = ws::load_folder(layout, "o");
     ASSERT_TRUE(still);
     EXPECT_EQ(still->kind, "overlay");
@@ -577,7 +606,7 @@ TEST(FolderTick, ResolvesEachProjectsIdleReapHours) {
     EXPECT_EQ(usage.error, "folder g: stored file of project p: project file: version must be 1, got 2");
 }
 
-TEST(FolderTick, ReapsACleanIdleGitFolderAndNotAnOverlay) {
+TEST(FolderTick, ReapsACleanIdleGitFolder) {
     ws::test::TempDir dir;
     const ws::Layout layout = layout_of(dir.path());
     ws::LifecycleWorld world = world_of(layout);
@@ -597,6 +626,9 @@ TEST(FolderTick, ReapsACleanIdleGitFolderAndNotAnOverlay) {
     git.git->shadow->commit = "abc";
     git.git->shadow->stamp = INT64_C(0x7fffffffffffffff);
     ASSERT_TRUE(ws::save_folder(layout, git));
+    auto snaps = ws::SnapshotStore::open_shared(layout.root); // the removal drops the view
+    ASSERT_TRUE(snaps);
+    world.snaps = &*snaps;
     const std::int64_t stamp = ws::folder_stamp(git);
     const std::int64_t idle_now = stamp + 25LL * 3'600'000'000'000LL;
     auto reaped = ws::folder_tick_one(world, "g", 24, idle_now);

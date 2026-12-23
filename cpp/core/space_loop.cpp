@@ -69,7 +69,6 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
     // bookFolder (spaceloop.go:575): every folder found at start is booked at
     // its recorded cap, for its lifetime, on the store's device (devOf).
     const uint64_t dev = sampler.stat_device(clean_path(inputs.root)).value_or(0);
-    uint64_t next_id = 0;
     for (const std::string &file : folder_record_files(inputs.folder_state_dir)) {
         const std::string base = file.substr(file.rfind('/') + 1);
         auto record = load_folder(layout, base.substr(0, base.size() - 5));
@@ -77,7 +76,7 @@ SpaceLoopState space_loop_start(const SpaceLoopInputs &inputs, const Sampler &sa
             continue; // Go skips a record that does not load
         }
         SpaceJob job;
-        job.id = ++next_id;
+        job.id = ++state.ledger.next_id;
         job.kind = "folder";
         job.project = record->project;
         job.key = record->id.empty() ? base.substr(0, base.size() - 5) : record->id;
@@ -175,6 +174,13 @@ void SpaceLoopRunner::sync_folders() {
                 std::max<uint64_t>(record->max_upper_bytes < 0 ? 0 : static_cast<uint64_t>(record->max_upper_bytes), 1),
                 dir_bytes(repo), sampler_.stat_device(private_dir).value_or(0)});
         }
+        if (record->kind == "overlay" && record->snapshot) {
+            // The snapshot is a copy of the upper, so the upper's cap.
+            const std::string dir = std::filesystem::path(record->snapshot->dir).parent_path().string();
+            shadows.emplace(id, ShadowBooking{record->project,
+                std::max<uint64_t>(record->max_upper_bytes < 0 ? 0 : static_cast<uint64_t>(record->max_upper_bytes), 1),
+                dir_bytes(dir), sampler_.stat_device(dir).value_or(0)});
+        }
     }
     std::string view_bytes;
     {
@@ -201,11 +207,9 @@ void SpaceLoopRunner::sync_folders() {
             }
             ++it;
         }
-        uint64_t next_id = 0;
-        for (const SpaceJob &job : state_.ledger.live) next_id = std::max(next_id, job.id);
         for (const auto &[id, shadow] : shadows) {
             if (!charged.contains(id) || booked.contains(id)) continue;
-            state_.ledger.live.push_back(SpaceJob{++next_id, "folder", shadow.project, id, shadow.cap,
+            state_.ledger.live.push_back(SpaceJob{++state_.ledger.next_id, "folder", shadow.project, id, shadow.cap,
                                                   "folder shadow cap", shadow.dev, true, shadow.bytes, true});
         }
         // Go's syncFolders ends with l.cond.Broadcast() under l.mu and then

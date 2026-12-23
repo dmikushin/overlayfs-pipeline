@@ -302,7 +302,7 @@ bool mount_gone(const std::string &mountpoint) {
 } // namespace
 
 TEST(FolderLifecycle, RecordGoldensRoundTrip) {
-    for (const char *name : {"folder-record", "folder-record-minimal"}) {
+    for (const char *name : {"folder-record", "folder-record-minimal", "folder-record-overlay"}) {
         SCOPED_TRACE(name);
         const std::string body = golden_body(name);
         auto parsed = ws::parse_folder_record_json(body, name);
@@ -584,7 +584,6 @@ TEST(Reaper, IdleDefaultAndGitClean) {
     shadow.ignored_work.clear();
     record.git->shadow = shadow;
     EXPECT_TRUE(ws::git_clean(record).clean);
-    EXPECT_FALSE(ws::overlay_clean().clean);
 }
 
 TEST(Reaper, AbandonedTransientSnapshotGoesAndAHeldLeaseStays) {
@@ -878,9 +877,11 @@ TEST(FolderLifecycle, KillPointsConverge) {
         auto view = fixture.store.stat("folder-f1-1");
         EXPECT_FALSE(view);
     }
-    for (const std::string &point : remove_points) {
+    for (std::size_t n = 0; n < remove_points.size(); ++n) {
+        const std::string &point = remove_points[n];
         SCOPED_TRACE(point);
-        Fixture fixture("kremove-" + point);
+        // Short: the control socket below it has a limit of 107 bytes.
+        Fixture fixture("k" + std::to_string(n));
         auto world = fixture.world();
         auto created = ws::folder_create(world, overlay_spec());
         ASSERT_TRUE(created) << created.error().to_string();

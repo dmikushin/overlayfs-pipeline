@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/journal.hpp"
+#include "core/json_go.hpp"
 
 namespace ws {
 
@@ -29,7 +30,33 @@ struct FolderPending {
     std::string base;
     std::string old_base;
     std::vector<std::string> new_lowers;
+    /// The snapshot an overlay folder's snapshot job makes, or its restore job
+    /// reads.
+    std::string dir{};
     bool operator==(const FolderPending &) const = default;
+};
+
+/// overlaySnapshot (overlay_snapshot.go): the last copy of an overlay folder's
+/// upper.
+struct FolderSnapshot {
+    std::string dir;
+    std::string taken;
+    std::string state;
+    uint64_t entries = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t reflinked_bytes = 0;
+    int64_t paused_us = 0;
+    /// false: stores into shared mappings may be missing.
+    bool mapped_flushed = false;
+    std::vector<std::string> sockets;
+    bool operator==(const FolderSnapshot &) const = default;
+};
+
+/// overlaySnapshotError: the last snapshot's failure, until one succeeds.
+struct FolderSnapshotError {
+    std::string at;
+    std::string reason;
+    bool operator==(const FolderSnapshotError &) const = default;
 };
 
 struct FolderLost {
@@ -147,6 +174,8 @@ struct FolderRecord {
     std::optional<FolderPending> pending;
     std::optional<FolderLost> lost;
     std::optional<FolderRestored> restored;
+    std::optional<FolderSnapshot> snapshot;
+    std::optional<FolderSnapshotError> snapshot_error;
     std::optional<FolderLease> lease;
     std::optional<FolderGit> git;
     bool operator==(const FolderRecord &) const = default;
@@ -197,6 +226,10 @@ std::expected<void, IoError> remove_folder_restore_journal(const Layout &layout,
 /// Compact encoding/json of a folder record, the bytes saveCreateJournal and
 /// removeFolder's journal write emit, without the trailing newline those
 /// writers append. Field order is the Go struct order.
+/// overlaySnapshot and overlaySnapshotError as encoding/json writes them.
+json::Value folder_snapshot_json(const FolderSnapshot &snapshot);
+json::Value folder_snapshot_error_json(const FolderSnapshotError &error);
+
 std::string folder_record_compact_json(const FolderRecord &record);
 
 /// Parse those bytes, compact or indented. A missing "git" key is a null git

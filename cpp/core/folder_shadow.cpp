@@ -16,6 +16,8 @@
 #include "core/folder_repo.hpp"
 #include "core/json_go.hpp"
 #include "core/killpoint.hpp"
+#include "core/overlay_snapshot.hpp"
+#include "core/walk_dir.hpp"
 
 #include <cstdio>
 #include <dirent.h>
@@ -1196,15 +1198,13 @@ std::uint64_t shadow_cap_of(const FolderRecord &folder) {
 std::uint64_t dir_bytes(const std::string &root) {
     std::uint64_t total = 0;
     std::set<std::uint64_t> seen;
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec)) return 0;
-    auto note = [&](const std::string &path) {
+    (void)walk_dir(root, [&](const WalkEntry &e) -> std::expected<Walk, IoError> {
         struct stat st {};
-        if (::lstat(path.c_str(), &st) != 0 || !seen.insert(st.st_ino).second) return;
-        total += static_cast<std::uint64_t>(st.st_blocks) * 512;
-    };
-    note(root);
-    for (const auto &ent : std::filesystem::recursive_directory_iterator(root, ec)) note(ent.path().string());
+        if (e.error == nullptr && ::lstat(e.path.c_str(), &st) == 0 && seen.insert(st.st_ino).second) {
+            total += static_cast<std::uint64_t>(st.st_blocks) * 512;
+        }
+        return Walk::Continue;
+    });
     return total;
 }
 
@@ -1463,6 +1463,12 @@ std::expected<void, IoError> remove_folder(const Layout &layout, const FolderRec
         std::filesystem::remove_all(git_view_path(folder), ec);
         if (ec) {
             return std::unexpected(IoError(ec.value(), "remove " + git_view_path(folder)));
+        }
+    }
+    if (!host.snapshots_dir.empty()) {
+        if (auto removed = remove_client_tree(host.snapshots_dir); !removed) {
+            return std::unexpected(IoError(removed.error().errno_value, "folder " + folder.id + ": remove its snapshots: " +
+                                                                            go_error_text(removed.error())));
         }
     }
     if (host.remove_view) {

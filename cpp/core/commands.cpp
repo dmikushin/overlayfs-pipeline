@@ -3,6 +3,7 @@
 // See commands.hpp. The request child is this process: stdout and stderr are
 // the descriptors the client sent, and the exit code is the reply's exit.
 
+#include "core/overlay_snapshot.hpp"
 #include "core/commands.hpp"
 #include "core/goflag.hpp"
 #include "core/folder_overlay.hpp"
@@ -105,6 +106,11 @@ extern char **environ;
 
 namespace ws::commands {
 namespace {
+
+/// Config.readonlyPluginTimeout: 0 means 10 s.
+template <typename Config> std::int64_t readonly_plugin_timeout(const Config &cfg) {
+    return cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+}
 
 constexpr int kReserveSpares = 4;
 constexpr int64_t kReserveSpareBytes = 64 << 10;
@@ -482,7 +488,7 @@ bool managed_name(std::string_view name) {
 Walked walk_records(const EngineConfig &cfg) {
     Walked out;
     auto plugin = dial_snapshot_plugin(cfg.socket,
-                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
+                                       readonly_plugin_timeout(cfg));
     if (!plugin) {
         out.error = plugin.error();
         return out;
@@ -1341,7 +1347,7 @@ int cmd_list(const EngineConfig &cfg, const std::vector<std::string> &args) {
         return command_usage_error("list", flags.error.empty() ? "list takes no positional arguments" : flags.error);
     }
     const bool usage = flags.bools.count("usage") != 0 && flags.bools.at("usage");
-    const int64_t timeout = cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+    const int64_t timeout = readonly_plugin_timeout(cfg);
     auto plugin = dial_snapshot_plugin(cfg.socket, timeout);
     if (!plugin) {
         return fail_with(plugin.error());
@@ -1390,7 +1396,7 @@ int cmd_ps(const EngineConfig &cfg, const std::vector<std::string> &args) {
     }
     // ps dials the store even when no project is recorded (git_source.go).
     auto plugin = dial_snapshot_plugin(cfg.socket,
-                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
+                                       readonly_plugin_timeout(cfg));
     if (!plugin) {
         return fail_with(plugin.error());
     }
@@ -3926,6 +3932,18 @@ json::Value folder_view_json(const EngineConfig &cfg, const Layout &layout, cons
     fields.emplace_back("repo_mount", json::Value::string(git.repo_mount));
     fields.emplace_back("restored", record.restored ? folder_restored_json(*record.restored) : json::Value::null());
     fields.emplace_back("shadow", git.shadow ? folder_shadow_json(*git.shadow) : json::Value::null());
+    if (record.kind == "overlay") {
+        // The snapshot (null: none yet), why the last attempt failed, and the
+        // work the upper holds now.
+        fields.emplace_back("snapshot", record.snapshot ? folder_snapshot_json(*record.snapshot) : json::Value::null());
+        fields.emplace_back("snapshot_error", record.snapshot_error ? folder_snapshot_error_json(*record.snapshot_error)
+                                                                    : json::Value::null());
+        const OverlayChanges changes = overlay_changes_of(record);
+        std::vector<std::pair<std::string, json::Value>> said{{"clean", json::Value::boolean(changes.clean)}};
+        if (!changes.paths.empty()) said.emplace_back("paths", json::Value::strings(changes.paths));
+        if (!changes.error.empty()) said.emplace_back("error", json::Value::string(changes.error));
+        fields.emplace_back("changes", json::Value::object(std::move(said)));
+    }
     fields.emplace_back("space", sorted_object({{"booked", json::Value::integer(record.max_upper_bytes)},
                                                  {"charged", json::Value::integer(static_cast<int64_t>(folder_upper_bytes(record)))}}));
     fields.emplace_back("state", json::Value::string(state));
@@ -3946,12 +3964,35 @@ void folder_print_text(const EngineConfig &cfg, const Layout &layout, const Fold
         write_fd(STDOUT_FILENO, "\tlost\t" + record.lost->at + ": " + record.lost->reason + " (store: " +
                                     record.lost->store + ")\n");
     }
-    if (record.restored) {
+    if (record.restored && record.kind == "overlay") {
+        const FolderRestored &restored = *record.restored;
+        std::string kept;
+        for (const std::string &k : restored.kept) kept += (kept.empty() ? "" : "; ") + k;
+        write_fd(STDOUT_FILENO, "\trestored\t" + restored.at + " onto " + restored.base + ": " + kept + "\n");
+        for (const std::string &lost : restored.lost) {
+            write_fd(STDOUT_FILENO, "\tlost\t" + lost + "\n");
+        }
+    } else if (record.restored) {
         const FolderRestored &restored = *record.restored;
         write_fd(STDOUT_FILENO, "\trestored\t" + restored.at + " from shadow " + restored.shadow + " of " +
                                     restored.shadow_taken + " onto " + restored.base + "\n");
         for (const std::string &lost : restored.lost) {
             write_fd(STDOUT_FILENO, "\tlost\t" + lost + "\n");
+        }
+    }
+    if (record.kind == "overlay") {
+        if (!record.snapshot) {
+            write_fd(STDOUT_FILENO, "\tsnapshot\tno snapshot yet\n");
+        } else {
+            write_fd(STDOUT_FILENO, "\tsnapshot\t" + record.snapshot->taken +
+                                        (record.snapshot->mapped_flushed
+                                             ? ""
+                                             : " (stores into shared mappings may be missing)") +
+                                        "\n");
+        }
+        if (record.snapshot_error) {
+            write_fd(STDOUT_FILENO,
+                     "\tsnapshot failed\t" + record.snapshot_error->at + ": " + record.snapshot_error->reason + "\n");
         }
     }
     for (const std::string &conflict : git.conflicts) {
@@ -4751,7 +4792,7 @@ int cmd_run(const EngineConfig &cfg, const std::vector<std::string> &args) {
     // runBuild dials the plugin once before all direct SnapshotStore calls;
     // the Go plugin itself exposes readiness only, not snapshot RPC methods.
     auto plugin = dial_snapshot_plugin(cfg.socket,
-                                       cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds);
+                                       readonly_plugin_timeout(cfg));
     if (!plugin) return fail_with(plugin.error());
     auto store = SnapshotStore::open_shared(cfg.root);
     if (!store) return fail_with(store.error().text);
@@ -5855,7 +5896,7 @@ int dispatch_main(int argc, char **argv) {
     // plugin before their command-specific positional or filesystem checks.
     if (command == "sweep" || command == "remove" || command == "archive" || command == "restore") {
         if (auto plugin = dial_snapshot_plugin(cfg->socket,
-                                               cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds);
+                                               readonly_plugin_timeout(*cfg));
             !plugin) {
             g_last_error = plugin.error();
             log_error(kExitFailure);
@@ -5952,6 +5993,7 @@ int dispatch_main(int argc, char **argv) {
                         // and the folder's work rules, refused before anything
                         // of the folder is written.
                         LifecycleWorld world;
+                        world.record_log = log_record_attrs;
                         world.layout = layout;
                         world.folders_dir = cfg->folders;
                         world.shadow_root = cfg->shadow_root;
@@ -5968,9 +6010,7 @@ int dispatch_main(int argc, char **argv) {
                             }
                         }
                         world.plugin_socket = cfg->socket;
-                        world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds == 0
-                                                            ? 10
-                                                            : cfg->readonly_plugin_timeout_seconds;
+                        world.plugin_timeout_seconds = readonly_plugin_timeout(*cfg);
                         auto plan = ws::folder_create_plan(world, *loaded, folder_caller(), created);
                         if (!plan) {
                             if (plan.error().classification == IoError::Classification::Usage) {
@@ -6172,7 +6212,7 @@ int dispatch_main(int argc, char **argv) {
                             } else {
                                 // dial (main.go:596-617): the plugin's socket
                                 // and readiness probe, then the store.
-                                const int64_t plugin_timeout = cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds;
+                                const int64_t plugin_timeout = readonly_plugin_timeout(*cfg);
                                 auto plugin = dial_snapshot_plugin(cfg->socket, plugin_timeout);
                                 if (!plugin) code = fail_with(plugin.error());
                                 else {
@@ -6310,10 +6350,13 @@ int dispatch_main(int argc, char **argv) {
                                                     WS_KILL_POINT("folder-journaled");
                                                     FolderRecord r = *record;
                                                     LifecycleWorld world;
+                                                    world.record_log = log_record_attrs;
                                                     world.layout = layout;
                                                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                                                     world.folder_job_wait = world.lock_timeout;
                                                     world.config_path = cfg->path;
+                                                    world.folders_dir = cfg->folders;
+                                                    world.shadow_root = cfg->shadow_root;
                                                     world.cancel = folder_cancel.get();
                                                     {
                                                         std::error_code self_ec;
@@ -6323,7 +6366,7 @@ int dispatch_main(int argc, char **argv) {
                                                     world.fuse_bin = WS_FUSE_BIN;
                                                     world.audit = g_audit_session.get();
                                                     world.plugin_socket = cfg->socket;
-                                                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                                                    world.plugin_timeout_seconds = readonly_plugin_timeout(*cfg);
                                                     world.snaps = &*store;
                                                     world.info_log = [](std::string_view message,
                                                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
@@ -6459,10 +6502,13 @@ int dispatch_main(int argc, char **argv) {
                 } else {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
+                    world.record_log = log_record_attrs;
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.config_path = cfg->path;
+                    world.folders_dir = cfg->folders;
+                    world.shadow_root = cfg->shadow_root;
                     world.cancel = folder_cancel.get();
                     {
                         std::error_code self_ec;
@@ -6507,9 +6553,12 @@ int dispatch_main(int argc, char **argv) {
                 } else if (op->second == "recover") {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
+                    world.record_log = log_record_attrs;
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     world.config_path = cfg->path;
+                    world.folders_dir = cfg->folders;
+                    world.shadow_root = cfg->shadow_root;
                     world.cancel = folder_cancel.get();
                     {
                         std::error_code self_ec;
@@ -6520,7 +6569,7 @@ int dispatch_main(int argc, char **argv) {
                     world.audit = g_audit_session.get();
                     world.plugin_socket = cfg->socket;
                     world.plugin_timeout_seconds =
-                        cfg->readonly_plugin_timeout_seconds == 0 ? 10 : cfg->readonly_plugin_timeout_seconds;
+                        readonly_plugin_timeout(*cfg);
                     world.info_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs);
@@ -6532,9 +6581,6 @@ int dispatch_main(int argc, char **argv) {
                     world.error_log = [](std::string_view message,
                                          const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "ERROR");
-                    };
-                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
-                        log_record_attrs(level, message, attrs);
                     };
                     world.recover_rechain = [&](std::string_view recover_id,
                                                 const FolderRechainJournal &journal) -> std::expected<void, IoError> {
@@ -6590,12 +6636,15 @@ int dispatch_main(int argc, char **argv) {
                 } else if (op->second == "tick") {
                     const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                     LifecycleWorld world;
+                    world.record_log = log_record_attrs;
                     world.layout = layout;
                     world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                     // Go's folderCommand leaves folderJobWait at its zero for a
                     // tick: a running job is deferred to the next round.
                     world.folder_job_wait = std::chrono::milliseconds{0};
                     world.config_path = cfg->path;
+                    world.folders_dir = cfg->folders;
+                    world.shadow_root = cfg->shadow_root;
                     world.cancel = folder_cancel.get();
                     {
                         std::error_code self_ec;
@@ -6605,7 +6654,7 @@ int dispatch_main(int argc, char **argv) {
                     world.fuse_bin = WS_FUSE_BIN;
                     world.audit = g_audit_session.get();
                     world.plugin_socket = cfg->socket;
-                    world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                    world.plugin_timeout_seconds = readonly_plugin_timeout(*cfg);
                     world.info_log = [](std::string_view message,
                                         const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs);
@@ -6617,9 +6666,6 @@ int dispatch_main(int argc, char **argv) {
                     world.error_log = [](std::string_view message,
                                          const std::vector<std::pair<std::string, std::string>> &attrs) {
                         log_info(message, attrs, "ERROR");
-                    };
-                    world.record_log = [](Level level, std::string_view message, const std::vector<Attr> &attrs) {
-                        log_record_attrs(level, message, attrs);
                     };
                     world.take_shadow = [&world](FolderRecord &record) -> std::expected<void, IoError> {
                         auto took = take_folder_shadow(world, record);
@@ -6667,12 +6713,15 @@ int dispatch_main(int argc, char **argv) {
                                 code = fail_with("folder " + id->second + ": " + why + "; the folder pass restores it from its shadow");
                             } else {
                                 LifecycleWorld world;
+                                world.record_log = log_record_attrs;
                                 world.layout = layout;
                                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                                 // Go's folderCommand sets folderJobWait = lockTimeout for
                                 // every op except recover and tick (folder.go:429-430).
                                 world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
                                 world.config_path = cfg->path;
+                                world.folders_dir = cfg->folders;
+                                world.shadow_root = cfg->shadow_root;
                                 world.cancel = folder_cancel.get();
                                 {
                                     std::error_code self_ec;
@@ -6682,7 +6731,7 @@ int dispatch_main(int argc, char **argv) {
                                 world.fuse_bin = WS_FUSE_BIN;
                                 world.audit = g_audit_session.get();
                                 world.plugin_socket = cfg->socket;
-                                world.plugin_timeout_seconds = cfg->readonly_plugin_timeout_seconds;
+                                world.plugin_timeout_seconds = readonly_plugin_timeout(*cfg);
                                 world.info_log = [](std::string_view message,
                                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
                                     log_info(message, attrs);
@@ -6694,10 +6743,6 @@ int dispatch_main(int argc, char **argv) {
                                 world.error_log = [](std::string_view message,
                                                      const std::vector<std::pair<std::string, std::string>> &attrs) {
                                     log_info(message, attrs, "ERROR");
-                                };
-                                world.record_log = [](Level level, std::string_view message,
-                                                      const std::vector<Attr> &attrs) {
-                                    log_record_attrs(level, message, attrs);
                                 };
                                 auto took = take_folder_shadow(world, *record);
                                 if (!took) {
@@ -6728,15 +6773,21 @@ int dispatch_main(int argc, char **argv) {
                 const Layout layout{cfg->root, cfg->state, cfg->projects, cfg->control};
                 const int caller = folder_caller();
                 LifecycleWorld world;
+                world.record_log = log_record_attrs;
                 world.layout = layout;
                 world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                 world.folder_job_wait = std::chrono::seconds{cfg->lock_timeout_seconds};
                 world.config_path = cfg->path;
+                world.folders_dir = cfg->folders;
+                world.shadow_root = cfg->shadow_root;
                 world.cancel = folder_cancel.get();
                 {
                     std::error_code self_ec;
                     world.self_path = std::filesystem::canonical("/proc/self/exe", self_ec).string();
                 }
+                world.plugin_socket = cfg->socket;
+                world.plugin_timeout_seconds =
+                    readonly_plugin_timeout(*cfg);
                 world.warn_log = [](std::string_view message,
                                     const std::vector<std::pair<std::string, std::string>> &attrs) {
                     log_info(message, attrs, "WARN");
@@ -6777,6 +6828,7 @@ int dispatch_main(int argc, char **argv) {
                             code = 0;
                         } else {
                             LifecycleWorld world;
+                            world.record_log = log_record_attrs;
                             world.layout = layout;
                             world.lock_timeout = std::chrono::seconds{cfg->lock_timeout_seconds};
                             const std::string live = live_lease_holder(world, *record);
@@ -7151,7 +7203,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     }
     if (command == "folder-mount") {
         const bool git_mount = flags.bools.count("git") != 0 && flags.bools.at("git");
-        if (record->pending && ((!git_mount && record->pending->op != "shadow") ||
+        if (record->pending && ((!git_mount && record->pending->op != "shadow" && record->pending->op != "snapshot") ||
                                 (git_mount && record->pending->op != "undelete" && record->pending->op != "shadow"))) {
             return refuse("folder-mount: folder " + record->id + " has an unfinished " + record->pending->op +
                           "; not mounting", kExitFailure);
@@ -7183,13 +7235,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
             if (auto emptied = empty_dir(record->store + "/work"); !emptied) {
                 return refuse(emptied.error().to_string(), kExitFailure);
             }
-            FolderMountRequest request;
-            request.id = record->id; request.store = record->store; request.lowers = record->lowers;
-            request.mountpoint = record->mount; request.owner_uid = static_cast<int>(record->owner_uid);
-            request.owner_gid = static_cast<int>(record->owner_gid); request.trash_max_bytes = static_cast<uint64_t>(record->trash_max_bytes);
-            request.max_upper_bytes = static_cast<uint64_t>(record->max_upper_bytes); request.build_dirs = record->build_dirs;
-            if (record->git) request.git_repo = record->git->repo;
-            argv = folder_mount_argv(fuse, request);
+            argv = folder_mount_argv(fuse, folder_mount_request(*record));
         }
         std::vector<std::string> environment;
         if (environ != nullptr) {
@@ -7211,6 +7257,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
     }
     const std::string &op = record->pending->op;
+    testhook::job_gate(cfg->path, op);
     const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
         if (error.exit_code > 0) {
             code = error.exit_code;
@@ -7303,6 +7350,20 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     if (op == "remove") {
         auto done = folder_remove_job(*record);
         if (!done) return refuse(done.error().to_string(), kExitFailure);
+        return 0;
+    }
+    if (op == "snapshot") {
+        auto done = overlay_snapshot_job(*record, fuse, static_cast<std::uint64_t>(cfg->min_free_bytes));
+        if (!done) {
+            return job_failure(IoError(done.error().errno_value, go_error_text(done.error())));
+        }
+        write_fd(STDOUT_FILENO, *done);
+        return 0;
+    }
+    if (op == "restore" && record->kind == "overlay") {
+        if (auto done = overlay_restore_job(*record, fuse); !done) {
+            return job_failure(IoError(done.error().errno_value, go_error_text(done.error())));
+        }
         return 0;
     }
     if (op == "restore") {
@@ -7491,7 +7552,7 @@ uint64_t warm_size(const EngineConfig &cfg, const ProjectConfig &project_cfg, co
     if (!loaded) {
         return 0;
     }
-    const int64_t timeout = cfg.readonly_plugin_timeout_seconds == 0 ? 10 : cfg.readonly_plugin_timeout_seconds;
+    const int64_t timeout = readonly_plugin_timeout(cfg);
     if (!dial_snapshot_plugin(cfg.socket, timeout)) {
         return 0;
     }

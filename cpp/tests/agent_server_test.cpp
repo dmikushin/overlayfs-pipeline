@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -2056,6 +2057,14 @@ TEST(FolderCreateChord, MatchesGo) {
                 fields.emplace_back(key, Value::object(std::move(git_fields)));
                 continue;
             }
+            if (key == "snapshot_error" && value.is_object()) {
+                const Value *reason = value.field("reason");
+                std::string text = reason == nullptr ? "<none>" : reason->str();
+                text = std::regex_replace(text, std::regex(R"((folder-job@[a-z0-9]+\.)[0-9a-f]{6})"), "$1<attempt>");
+                text = std::regex_replace(text, std::regex(R"(time=\S+)"), "time=<time>");
+                fields.emplace_back(key, Value::string(text));
+                continue;
+            }
             fields.emplace_back(key, value);
         }
         return canonical_json(normalize_record_value(Value::object(std::move(fields)), root));
@@ -2082,6 +2091,14 @@ TEST(FolderCreateChord, MatchesGo) {
             << id << " stdout";
         EXPECT_EQ(normalize_output(cpp_create.err, cpp.root), normalize_output(go_create.err, go.root))
             << id << " stderr";
+        if (!test_case.expect_channel) {
+            // The create kicks the folder pass, which snapshots an overlay folder; under the fake systemd nobody
+            // serves it, so both daemons record the same failure.
+            const auto tried = [&](const Daemon &d) {
+                return ws::test::read_file(d.root + "/state/folders/" + id + ".json").find("snapshot_error") != std::string::npos;
+            };
+            EXPECT_TRUE(wait_until([&] { return tried(go) && tried(cpp); }, 20000ms)) << tried(go) << tried(cpp);
+        }
         const std::string go_record = record_without_pending(go.root + "/state/folders/" + id + ".json", go.root);
         const std::string cpp_record = record_without_pending(cpp.root + "/state/folders/" + id + ".json", cpp.root);
         EXPECT_EQ(cpp_record, go_record) << id << " folder record";

@@ -30,6 +30,7 @@ the C++ daemon's normalized result with the committed Go golden.
 import argparse
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -59,7 +60,14 @@ VOLATILE_ENV = {
 def folder_record(base: pathlib.Path, folder_id: str) -> dict:
     store = base / "store" / folder_id
     (store / "upper").mkdir(parents=True, exist_ok=True)
+    # Nobody serves the folder, so a pass must find its snapshot current: the
+    # state of an empty upper as overlayUpperState (overlay_snapshot.go) digests it.
+    st = (store / "upper").lstat()
+    state = hashlib.sha256(('"%s" %d %o %d %d %d %d\n%d\n' % (
+        store / "upper", st.st_ino, st.st_mode, st.st_nlink, st.st_rdev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)).encode()).hexdigest()
     return {
+        "snapshot": {"dir": str(base / "snapshots" / folder_id / "1"), "taken": "2026-12-01T00:00:00Z", "state": state,
+                     "entries": 0, "copied_bytes": 0, "reflinked_bytes": 0, "paused_us": 0, "mapped_flushed": True},
         "id": folder_id, "project": "p", "owner_uid": os.geteuid(),
         "owner_gid": os.getegid(), "kind": "overlay", "generation": "",
         "lowers": [], "view": "", "views": 0, "mount": "", "parent": "",
@@ -90,7 +98,8 @@ def make_fixture(base: pathlib.Path) -> pathlib.Path:
     }
     path = base / "config.json"
     path.write_text(json.dumps(config) + "\n")
-    # A valid overlay folder with its upper present is a silent tick entry; it
+    # A valid overlay folder with its upper present and its snapshot current is
+    # a tick entry without a job; it
     # exists so `folder lease`/`unlease` succeed on the fixture.
     (base / "state/folders/bad.json").write_text("{}\n")
     (base / "state/folders/leased.json").write_text(

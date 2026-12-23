@@ -380,6 +380,17 @@ CASES = [
     ("rm-folder-bad-json", ["rm", "c1"]),
     ("rm-folder-shadow-bad-type", ["rm", "c1"]),
     ("rm-folder-git-work-elem", ["rm", "c1"]),
+    # An overlay folder: the service's reading of its upper (`changes`) decides, not a shadow.
+    ("rm-changes-clean", ["rm", "c1"]),
+    ("rm-changes-file", ["rm", "c1"]),
+    ("rm-changes-unreadable", ["rm", "c1"]),
+    ("rm-changes-null", ["rm", "c1"]),
+    ("rm-changes-empty", ["rm", "c1"]),
+    ("rm-changes-bad-type", ["rm", "c1"]),
+    ("rm-changes-bad-clean", ["rm", "c1"]),
+    ("rm-changes-bad-paths", ["rm", "c1"]),
+    ("rm-changes-bad-path-elem", ["rm", "c1"]),
+    ("rm-changes-bad-error", ["rm", "c1"]),
     ("rm-discard", ["rm", "--discard", "c1"]),
     ("rm-discard-after", ["rm", "c1", "--discard"]),
     ("rm-discard-single-dash", ["rm", "-discard", "c1"]),
@@ -1094,12 +1105,14 @@ def rm_setup(units=(), records=(), extra=None):
 _MISSING = object()
 
 
-def rm_folder(fid, project="p", shadow=_MISSING, lease=None):
+def rm_folder(fid, project="p", shadow=_MISSING, lease=None, changes=_MISSING):
     entry = {"id": fid, "mount": "/mnt", "project": project}
     if shadow is not _MISSING:
         entry["shadow"] = shadow
     if lease is not None:
         entry["lease"] = lease
+    if changes is not _MISSING:
+        entry["changes"] = changes
     return entry
 
 
@@ -2093,6 +2106,56 @@ CASE_CONFIG = {
             records=[("c1", [rm_attachment()], None, None)]),
         "script": [rm_ls(rm_folders(rm_folder("folder-1",
                                             shadow={"clean": True, "git_work": [1]})))]},
+    "rm-changes-clean": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"clean": True}))), rm_release("folder-1", stdout="released folder-1\n")]},
+    "rm-changes-file": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"clean": False, "paths": ["who", "d/x (deleted)", "a", "b", "c", "and more"]})))]},
+    "rm-changes-unreadable": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"clean": False, "error": "the folder is lost: <why>"})))]},
+    "rm-changes-null": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes=None)))]},
+    "rm-changes-empty": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={})))]},
+    "rm-changes-bad-type": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes="x")))]},
+    "rm-changes-bad-clean": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"clean": 1})))]},
+    "rm-changes-bad-paths": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"paths": "x"})))]},
+    "rm-changes-bad-path-elem": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"paths": ["a", 1]})))]},
+    "rm-changes-bad-error": {
+        "setup": rm_setup(
+            units=[("overlayfs-workspace-c1.service", "inactive")],
+            records=[("c1", [rm_attachment()], None, None)]),
+        "script": [rm_ls(rm_folders(rm_folder("folder-1", shadow=None, changes={"error": []})))]},
     "rm-discard": {
         "setup": rm_setup(
             units=[("overlayfs-workspace-c1.service", "inactive")],

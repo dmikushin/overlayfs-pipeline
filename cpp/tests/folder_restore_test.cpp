@@ -1177,7 +1177,12 @@ TEST(FolderRestore, RecoveryLogsMatchGo) {
         ws::FolderRecord record;
         record.id = "f";
         record.project = "p";
-        record.kind = "overlay";
+        // An overlay folder's finish mounts it through its unit, which this
+        // fixture cannot: tests/record_overlay_snapshot.py has that case.
+        record.kind = restored ? "git" : "overlay";
+        if (restored) {
+            record.git = ws::FolderGit{};
+        }
         record.store = dir("store");
         ASSERT_TRUE(ws::save_folder_record(layout, record));
         ws::FolderRestoreJournal journal;

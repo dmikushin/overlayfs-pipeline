@@ -5,7 +5,7 @@
 // (reaper.go). d49bcce: idle reap defaults to 24 hours and runs in the
 // daemon, not in a client. 0 disables it. An overlay folder is not reaped:
 // folderTickOne returns before the reaper when Git is nil (7ea5363), and
-// overlayFolder.Clean refuses (O4, no shadow to rebuild from).
+// overlayFolder.Clean reads the upper.
 
 #pragma once
 
@@ -50,8 +50,8 @@ struct CleanProof {
 /// gitClean. The first failing clause is the reason, at most five items.
 CleanProof git_clean(const FolderRecord &record);
 
-/// overlayFolder.Clean: never clean. The reason names O4.
-CleanProof overlay_clean();
+/// overlayFolder.Clean: the upper holds no work (overlay_work).
+std::expected<CleanProof, IoError> overlay_clean(const FolderRecord &record);
 
 struct ReapResult {
     std::string text; ///< "removed" or "kept: ..."

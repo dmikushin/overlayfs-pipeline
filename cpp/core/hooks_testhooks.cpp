@@ -10,6 +10,7 @@
 
 #include "core/killpoint.hpp"
 
+#include <sys/file.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -153,6 +154,23 @@ bool snapserve_open_delay(std::string_view config_path, const std::function<bool
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return false;
+}
+
+void job_gate(std::string_view config_path, std::string_view op) {
+    const std::string path(config_path);
+    const std::size_t slash = path.rfind('/');
+    std::ifstream input((slash == std::string::npos ? "." : path.substr(0, slash)) + "/test-hooks/JOB_GATE");
+    std::string gate, gated;
+    if (!(input >> gate >> gated) || gated != op) {
+        return;
+    }
+    const int fd = ::open(gate.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    while (::flock(fd, LOCK_SH) != 0 && errno == EINTR) {
+    }
+    ::close(fd);
 }
 
 void publish_delay() {

@@ -1,0 +1,48 @@
+# golden folder-record-overlay.golden
+# path <state>/folders/<id>.json
+# writer internal/engine/folder.go:268 saveFolder
+# source real-writer
+# placeholders below are only writer-filled fields; a case input is not rewritten
+# the engine wrote no other byte than these lines' content below
+{
+ "id": "fo",
+ "project": "demo",
+ "owner_uid": 1000,
+ "owner_gid": 1000,
+ "kind": "overlay",
+ "generation": "demo.1.dir-1",
+ "lowers": [
+  "demo.1.dir-1"
+ ],
+ "view": "folder-fo-1",
+ "views": 1,
+ "mount": "/corpus/folders/fo/tree",
+ "parent": "/corpus/folders/fo",
+ "path_in_container": "/src",
+ "store": "/corpus/root/folders/fo",
+ "max_upper_bytes": 1073741824,
+ "trash_max_bytes": 0,
+ "created": "2026-12-08T10:00:00Z",
+ "pending": {
+  "op": "snapshot",
+  "dir": "/corpus/projects/private/demo/snapshots/fo/4"
+ },
+ "snapshot": {
+  "dir": "/corpus/projects/private/demo/snapshots/fo/3",
+  "taken": "2026-12-08T10:02:00.123456789Z",
+  "state": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "entries": 7,
+  "copied_bytes": 1099511627776,
+  "reflinked_bytes": 4096,
+  "paused_us": 1500,
+  "mapped_flushed": true,
+  "sockets": [
+   "run/s"
+  ]
+ },
+ "snapshot_error": {
+  "at": "2026-12-08T10:03:00Z",
+  "reason": "folder fo: its daemon could not snapshot the upper: \u003cwhy\u003e \u0026 \"where\""
+ },
+ "git": null
+}

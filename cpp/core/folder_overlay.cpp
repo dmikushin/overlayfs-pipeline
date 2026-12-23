@@ -229,7 +229,7 @@ std::expected<std::string, IoError> readlink_nofollow(const std::string &root, s
     return std::string(buf, static_cast<std::size_t>(n));
 }
 
-[[maybe_unused]] std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
+std::expected<std::string, IoError> layer_lookup(const std::string &layer, const std::vector<std::string> &parts) {
     Fd fd(::open(layer.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (fd.fd < 0) {
         if (errno == ENOENT) {
@@ -943,6 +943,35 @@ std::expected<bool, IoError> same_as_lower(const std::string &upper, std::string
         return std::unexpected(y.error());
     }
     return *x == *y;
+}
+
+std::expected<std::string, IoError> lower_layer_of(const std::vector<std::string> &lowers, std::string_view rel) {
+    auto parts = split_rel(rel);
+    if (!parts) {
+        return std::unexpected(parts.error());
+    }
+    for (const std::string &lower : lowers) {
+        auto what = layer_lookup(lower, *parts);
+        if (!what) {
+            return std::unexpected(what.error());
+        }
+        if (*what != "pass") {
+            return *what == "file" ? lower : std::string();
+        }
+    }
+    return std::string();
+}
+
+std::expected<struct stat, IoError> lstat_no_follow(const std::string &root, std::string_view rel) {
+    return lstat_nofollow(root, rel);
+}
+
+std::expected<bool, IoError> overlay_dir_opaque(const std::string &path) {
+    const Fd fd(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd.fd < 0) {
+        return std::unexpected(io_errno(errno));
+    }
+    return opaque_fd(fd.fd);
 }
 
 bool under_build_dir(std::string_view rel, const std::vector<std::string> &builds) {

@@ -79,17 +79,6 @@ std::string overlay_classifier_options(const FolderRecord &record) {
 
 std::int64_t overlay_stamp(const FolderRecord &record) { return folder_stamp(record); }
 
-OverlayPass overlay_tick(const FolderRecord &record) { return OverlayPass{record.id, std::string(kOverlayKind)}; }
-
-OverlayRestore overlay_restore_lost(const FolderRecord &record, std::string_view why) {
-    OverlayRestore out;
-    out.id = record.id;
-    out.kind = std::string(kOverlayKind);
-    out.restore = "deferred: an overlay folder has no shadow to rebuild it from yet (O4); its store went with " +
-                  std::string(why);
-    return out;
-}
-
 std::expected<std::string, IoError> overlay_prepare(const FolderRecord &record) {
     for (const char *name : {"upper", "work", "trash"}) {
         if (auto made = mkdir_0700(join_path(record.store, name)); !made) {

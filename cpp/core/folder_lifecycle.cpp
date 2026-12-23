@@ -15,6 +15,7 @@
 #include "core/killpoint.hpp"
 #include "core/lock.hpp"
 #include "core/overlay_base.hpp"
+#include "core/overlay_snapshot.hpp"
 #include "core/project.hpp"
 #include "core/project_claim.hpp"
 #include "core/reaper.hpp"
@@ -414,16 +415,10 @@ std::expected<void, IoError> chain_lowers(LifecycleWorld &world, std::string_vie
     return {};
 }
 
+// The mount points only, as Go's folderDirs: making the store's directories
+// here gave a folder whose store was lost a new empty upper at its next mount
+// attempt, and the loss was never seen.
 std::expected<void, IoError> folder_dirs_impl(const FolderRecord &record) {
-    for (const std::string &dir : {join_path(record.store, "upper"), join_path(record.store, "work"),
-                                   join_path(record.store, "trash")}) {
-        if (auto made = mkdir_mode(dir, 0700, true); !made) {
-            return made;
-        }
-        if (::chmod(dir.c_str(), 0700) != 0) {
-            return std::unexpected(fail(errno, "folder_lifecycle: chmod " + dir + " failed (" + std::strerror(errno) + ")"));
-        }
-    }
     const std::string root = std::filesystem::path(record.parent).parent_path().string();
     if (!exists_stat(root)) {
         return std::unexpected(fail(ENOENT, "folder: the folders directory " + root +
@@ -841,9 +836,10 @@ std::expected<void, IoError> detach_and_remove_store(const FolderRecord &record)
         (void)unmount_quiet(record.git->repo_mount);
     }
     if (!record.store.empty()) {
-        if (auto removed = remove_tree(record.store); !removed) {
+        // The upper has the client's modes: a directory of mode 000 included.
+        if (auto removed = remove_client_tree(record.store); !removed) {
             return std::unexpected(fail(removed.error().errno_value, "folder-job: remove " + record.store + ": " +
-                                                                       removed.error().to_string()));
+                                                                       go_error_text(removed.error())));
         }
     }
     return {};
@@ -1611,13 +1607,10 @@ std::expected<std::string, IoError> take_folder_shadow(LifecycleWorld &world, Fo
         if (auto saved = save_folder(world.layout, record); !saved) {
             return std::unexpected(saved.error());
         }
-        folder_error_record(world, "folder shadow refused: over the shadow cap; the folder is not reapable",
-                            {{"folder", record.id},
-                             {"project", record.project},
-                             {"owner_uid", std::to_string(record.owner_uid)},
-                             {"bytes", std::to_string(bytes)},
-                             {"cap", std::to_string(cap)},
-                             {"repo", shadow_repo(record)}});
+        folder_record_attrs(world, Level::Error, "folder shadow refused: over the shadow cap; the folder is not reapable",
+                            {Attr::str("folder", record.id), Attr::str("project", record.project),
+                             Attr::integer("owner_uid", record.owner_uid), Attr::uinteger("bytes", bytes),
+                             Attr::uinteger("cap", cap), Attr::str("repo", shadow_repo(record))});
         return std::unexpected(fail(EIO, "folder " + record.id + ": shadow refused: " +
                                                record.git->shadow_refused->reason +
                                                "; the folder is not reapable until a shadow fits"));
@@ -1625,11 +1618,10 @@ std::expected<std::string, IoError> take_folder_shadow(LifecycleWorld &world, Fo
     record.git->shadow_refused.reset();
     if (const std::string why = field_string("waiting"); !why.empty()) {
         if (!record.git->waiting || record.git->waiting->reason != why) {
-            folder_warn_record(world, "folder shadow waits for the folder's next request: objects the client has not delivered",
-                               {{"folder", record.id},
-                                {"project", record.project},
-                                {"owner_uid", std::to_string(record.owner_uid)},
-                                {"reason", why}});
+            folder_record_attrs(world, Level::Warn,
+                                "folder shadow waits for the folder's next request: objects the client has not delivered",
+                                {Attr::str("folder", record.id), Attr::str("project", record.project),
+                                 Attr::integer("owner_uid", record.owner_uid), Attr::str("reason", why)});
         }
         record.git->waiting = FolderWaiting{utc_now(), why, stamp, ""};
         if (auto saved = save_folder(world.layout, record); !saved) {
@@ -1653,14 +1645,13 @@ std::expected<std::string, IoError> take_folder_shadow(LifecycleWorld &world, Fo
         return std::unexpected(saved.error());
     }
     if (!field_bool("unchanged")) {
-        folder_info_record(world, "folder shadow taken",
-                           {{"folder", record.id},
-                            {"project", record.project},
-                            {"commit", record.git->shadow->commit},
-                            {"ref", std::string(kShadowRefPrefix) + record.id},
-                            {"repo", shadow_repo(record)},
-                            {"clean", record.git->shadow->clean ? "true" : "false"},
-                            {"ignored_work", std::to_string(record.git->shadow->ignored_work.size())}});
+        folder_record_attrs(world, Level::Info, "folder shadow taken",
+                            {Attr::str("folder", record.id), Attr::str("project", record.project),
+                             Attr::str("commit", record.git->shadow->commit),
+                             Attr::str("ref", std::string(kShadowRefPrefix) + record.id),
+                             Attr::str("repo", shadow_repo(record)), Attr::boolean("clean", record.git->shadow->clean),
+                             Attr::integer("ignored_work",
+                                           static_cast<std::int64_t>(record.git->shadow->ignored_work.size()))});
     }
     return report_text;
 }
@@ -1720,8 +1711,16 @@ std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRe
                 return swept;
             }
         }
+        if (world.snaps != nullptr) {
+            return drop_view_for_remove(world, folder);
+        }
+        auto store = RecoveryStore::open(world);
+        if (!store) {
+            return std::unexpected(store.error());
+        }
         return drop_view_for_remove(world, folder);
     };
+    host.snapshots_dir = record.kind == "overlay" ? overlay_snapshots_dir(world, record) : std::string();
     if (auto removed = remove_folder(world.layout, record, host); !removed) {
         return removed;
     }
@@ -1918,6 +1917,7 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
         }
         return drop_view_for_remove(world, folder);
     };
+    host.snapshots_dir = record->kind == "overlay" ? overlay_snapshots_dir(world, *record) : std::string();
     if (auto removed = remove_folder(world.layout, *record, host); !removed) {
         return removed;
     }
@@ -2031,9 +2031,14 @@ std::expected<void, IoError> check_linger() {
 
 namespace {
 
-FolderMountRequest mount_request_of(const FolderRecord &record) {
+FolderMountRequest mount_request_of(const FolderRecord &record) { return folder_mount_request(record); }
+
+} // namespace
+
+FolderMountRequest folder_mount_request(const FolderRecord &record) {
     FolderMountRequest request;
     request.id = record.id;
+    request.kind = record.kind;
     request.store = record.store;
     request.lowers = record.lowers;
     request.mountpoint = record.mount;
@@ -2047,6 +2052,12 @@ FolderMountRequest mount_request_of(const FolderRecord &record) {
     }
     return request;
 }
+
+std::string folder_private_dir(const LifecycleWorld &world, std::string_view project) {
+    return join_path(folder_shadow_root(world), std::string(project));
+}
+
+namespace {
 
 // The engine config of a layout whose file is the caller's: project_paths and
 // lock wait come from the world that create got, everything else from the
@@ -2894,6 +2905,9 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
         leased.classification = IoError::Classification::Usage;
         return std::unexpected(leased);
     }
+    if (auto stopped = stop_folder_mount_units(world.layout, *record); !stopped) {
+        return std::unexpected(stopped.error());
+    }
     if (auto stopped = stop_folder_daemon(*record); !stopped) {
         return std::unexpected(stopped.error());
     }
@@ -2926,11 +2940,9 @@ std::expected<std::string, IoError> folder_release(LifecycleWorld &world, int ui
     if (auto removed = finish_remove(world, *record); !removed) {
         return std::unexpected(removed.error());
     }
-    folder_info_record(world, "folder released",
-                       {{"folder", std::string(id)},
-                        {"project", record->project},
-                        {"owner_uid", std::to_string(record->owner_uid)},
-                        {"shadow", shadow}});
+    folder_record_attrs(world, Level::Info, "folder released",
+                        {Attr::str("folder", std::string(id)), Attr::str("project", record->project),
+                         Attr::integer("owner_uid", record->owner_uid), Attr::str("shadow", shadow)});
     return "released " + std::string(id) + "\n";
 }
 

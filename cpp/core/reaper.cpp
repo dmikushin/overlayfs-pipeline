@@ -4,7 +4,9 @@
 
 #include "core/folder_repo.hpp"
 #include "core/lock.hpp"
+#include "core/overlay_snapshot.hpp"
 #include "core/path_util.hpp"
+#include "core/walk_dir.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -36,17 +38,12 @@ void note_stamp(const std::string &path, std::int64_t &newest) {
 }
 
 void walk_stamp(const std::string &root, std::int64_t &newest) {
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec)) {
-        return;
-    }
-    note_stamp(root, newest);
-    if (!std::filesystem::is_directory(root, ec)) {
-        return;
-    }
-    for (const auto &entry : std::filesystem::recursive_directory_iterator(root, ec)) {
-        note_stamp(entry.path().string(), newest);
-    }
+    (void)walk_dir(root, [&](const WalkEntry &e) -> std::expected<Walk, IoError> {
+        if (e.error == nullptr) {
+            note_stamp(e.path, newest);
+        }
+        return Walk::Continue;
+    });
 }
 
 std::vector<std::string> first_n(const std::vector<std::string> &items, std::size_t n) {
@@ -134,22 +131,7 @@ std::expected<LeaseProbe, int> probe_lease(const std::string &path) {
     return LeaseProbe{false, std::move(*opened)};
 }
 
-FolderMountRequest mount_of(const FolderRecord &record) {
-    FolderMountRequest request;
-    request.id = record.id;
-    request.store = record.store;
-    request.lowers = record.lowers;
-    request.mountpoint = record.mount;
-    request.owner_uid = static_cast<int>(record.owner_uid);
-    request.owner_gid = static_cast<int>(record.owner_gid);
-    request.trash_max_bytes = static_cast<std::uint64_t>(record.trash_max_bytes);
-    request.max_upper_bytes = static_cast<std::uint64_t>(record.max_upper_bytes);
-    request.build_dirs = record.build_dirs;
-    if (record.git) {
-        request.git_repo = record.git->repo;
-    }
-    return request;
-}
+FolderMountRequest mount_of(const FolderRecord &record) { return folder_mount_request(record); }
 
 // folder_shadow.go's two lines. An attribute is present only where Go's
 // logger.Info names it; a null sink is a test with no logger.
@@ -282,14 +264,68 @@ CleanProof git_clean(const FolderRecord &record) {
     return {true, {}};
 }
 
-CleanProof overlay_clean() {
-    return {false, "an overlay folder has no shadow to rebuild its runtime from yet (O4)"};
+std::expected<CleanProof, IoError> overlay_clean(const FolderRecord &record) {
+    auto work = overlay_work(record);
+    if (!work) {
+        return std::unexpected(work.error());
+    }
+    if (work->empty()) {
+        return CleanProof{true, {}};
+    }
+    return CleanProof{false, "its upper holds changes: " + join_comma(*work)};
 }
 
 namespace {
 
+// overlayReap: a folder that holds work is kept without being unmounted; one
+// that does not is stopped, looked at again and removed.
+std::expected<ReapResult, IoError> overlay_reap(LifecycleWorld &world, const FolderRecord &record, double idle,
+                                                double hours, AuditRecordSink *sink) {
+    const auto kept = [&](const std::string &why) {
+        write_kept(&world, sink, record, idle, hours, why, true);
+        return ReapResult{"kept: " + why};
+    };
+    auto proof = overlay_clean(record);
+    if (!proof) {
+        return std::unexpected(proof.error());
+    }
+    if (!proof->clean) {
+        return kept(proof->reason);
+    }
+    if (auto stopped = stop_folder_mount_units(world.layout, record); !stopped) {
+        return std::unexpected(stopped.error());
+    }
+    proof = overlay_clean(record);
+    if (!proof || !proof->clean) {
+        auto mounted = start_folder_mount_units(world.layout, record, world.config_path, world.self_path);
+        if (!mounted && !proof) {
+            return std::unexpected(fail(proof.error().errno_value, go_error_text(proof.error()) + "\n" +
+                                                                       go_error_text(mounted.error())));
+        }
+        if (!mounted) {
+            return std::unexpected(mounted.error());
+        }
+        if (!proof) {
+            return std::unexpected(proof.error());
+        }
+        return kept(proof->reason);
+    }
+    if (auto removed = finish_remove(world, record); !removed) {
+        return std::unexpected(removed.error());
+    }
+    record_info(&world, sink, "folder reaped",
+                {Attr::str("folder", record.id), Attr::str("project", record.project),
+                 Attr::integer("owner_uid", record.owner_uid), Attr::floating("idle_hours", idle),
+                 Attr::floating("idle_reap_hours", hours),
+                 Attr::str("proof", "no work in its upper outside " + build_dirs_joined(record))});
+    return ReapResult{"removed"};
+}
+
 std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, FolderRecord record, double idle,
                                                    double hours, AuditRecordSink *sink) {
+    if (record.kind == "overlay") {
+        return overlay_reap(world, record, idle, hours, sink);
+    }
     auto kept = [&](std::string reason, bool with_shadow = false) -> ReapResult {
         write_kept(&world, sink, record, idle, hours, reason, true, with_shadow);
         return ReapResult{"kept: " + reason};
@@ -326,7 +362,7 @@ std::expected<ReapResult, IoError> folder_reap_impl(LifecycleWorld &world, Folde
             return kept("it waits for its next request (ruling F8): " + record.git->waiting->reason);
         }
     }
-    const CleanProof proof = has_repo ? git_clean(record) : overlay_clean();
+    const CleanProof proof = git_clean(record);
     if (!proof.clean) {
         if (auto remounted = start_folder_mount(world.fuse_bin, mount_of(record)); !remounted) {
             return std::unexpected(remounted.error());

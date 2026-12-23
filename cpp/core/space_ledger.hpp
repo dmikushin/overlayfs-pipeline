@@ -165,6 +165,9 @@ struct SpaceLedgerState {
     SpaceSample sample;
     std::vector<SpaceJob> live;  // Go: map[uint64]*spaceJob, unordered
     std::vector<SpaceJob> queue; // Go: []*spaceJob, admission order
+    /// Go's l.nextID: the last id given, by whoever books (start, admit, the
+    /// folder pass). folder_created finds a job by its id.
+    uint64_t next_id = 0;
     uint64_t default_reserve = 0;
 
     /// The reservation of a job of KIND (spaceloop.go:269): a folder's cap
@@ -407,7 +410,6 @@ class SpaceLedger {
     std::condition_variable cond_;
     std::condition_variable kick_cv_;
     bool kicked_ = false;
-    uint64_t next_id_ = 0;
     uint64_t episode_starts_ = 0;
     uint64_t episodes_ = 0;
     uint64_t exhausted_seq_ = 0;

@@ -6,6 +6,7 @@
 #include "core/folder_shadow.hpp"
 #include "core/json_go.hpp"
 #include "core/overlay_folder.hpp"
+#include "core/overlay_snapshot.hpp"
 #include "core/path_util.hpp"
 #include "core/reaper.hpp"
 #include "core/sysx.hpp"
@@ -38,7 +39,7 @@ json::Value restored_json(const std::optional<FolderRestored> &restored) {
         return json::Value::null();
     }
     const FolderRestored &r = *restored;
-    return json::Value::object({
+    std::vector<std::pair<std::string, json::Value>> fields{
         {"at", json::Value::string(r.at)},
         {"shadow", json::Value::string(r.shadow)},
         {"shadow_taken", json::Value::string(r.shadow_taken)},
@@ -46,10 +47,13 @@ json::Value restored_json(const std::optional<FolderRestored> &restored) {
         {"base", json::Value::string(r.base)},
         {"head", json::Value::string(r.head)},
         {"written", json::Value::integer(r.written)},
-        {"conflicts", json::Value::strings(r.conflicts)},
-        {"kept", json::Value::strings(r.kept)},
-        {"lost", json::Value::strings(r.lost)},
-    });
+    };
+    if (!r.conflicts.empty()) { // omitempty
+        fields.emplace_back("conflicts", json::Value::strings(r.conflicts));
+    }
+    fields.emplace_back("kept", json::Value::strings(r.kept));
+    fields.emplace_back("lost", json::Value::strings(r.lost));
+    return json::Value::object(std::move(fields));
 }
 
 json::Value lost_json(const std::optional<FolderLost> &lost) {
@@ -100,26 +104,16 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
     if (journal->restored && !record->pending) {
         folder_info_record(world, "folder restore recovered: finished from its journal",
                            {{"folder", std::string(id)}});
+        if (overlay_kind(*record)) {
+            return overlay_finish_restore(world, *record, *journal->restored);
+        }
         std::error_code ec;
         std::filesystem::remove_all(join_path(record->store, "rechain-plan"), ec);
         if (ec) {
             return std::unexpected(IoError(ec.value(), "folder " + std::string(id) + ": remove rechain-plan: " + ec.message()));
         }
         if (!record->mount.empty()) {
-            FolderMountRequest request;
-            request.id = record->id;
-            request.store = record->store;
-            request.lowers = record->lowers;
-            request.mountpoint = record->mount;
-            request.owner_uid = static_cast<int>(record->owner_uid);
-            request.owner_gid = static_cast<int>(record->owner_gid);
-            request.trash_max_bytes = static_cast<std::uint64_t>(record->trash_max_bytes);
-            request.max_upper_bytes = static_cast<std::uint64_t>(record->max_upper_bytes);
-            request.build_dirs = record->build_dirs;
-            if (record->git) {
-                request.git_repo = record->git->repo;
-            }
-            if (auto mounted = start_folder_mount(world.fuse_bin, request); !mounted) {
+            if (auto mounted = start_folder_mount(world.fuse_bin, folder_mount_request(*record)); !mounted) {
                 return std::unexpected(mounted.error());
             }
         }
@@ -133,7 +127,9 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
     folder_info_record(world, "folder restore recovered: run again",
                        {{"folder", std::string(id)}, {"store", why}});
     if (overlay_kind(*record)) {
-        (void)overlay_restore_lost(*record, why);
+        if (auto restored = overlay_restore_lost(world, *record, why); !restored) {
+            return std::unexpected(restored.error());
+        }
         return {};
     }
     auto store = RecoveryStore::open(world);
@@ -145,17 +141,7 @@ std::expected<void, IoError> recover_restore_impl(LifecycleWorld &world, std::st
         if (folder.mount.empty()) {
             return {};
         }
-        FolderMountRequest request;
-        request.id = folder.id;
-        request.store = folder.store;
-        request.lowers = folder.lowers;
-        request.mountpoint = folder.mount;
-        request.owner_uid = static_cast<int>(folder.owner_uid);
-        request.owner_gid = static_cast<int>(folder.owner_gid);
-        if (folder.git) {
-            request.git_repo = folder.git->repo;
-        }
-        auto mounted = start_folder_mount(world.fuse_bin, request);
+        auto mounted = start_folder_mount(world.fuse_bin, folder_mount_request(folder));
         if (!mounted) {
             return std::unexpected(mounted.error());
         }
@@ -205,9 +191,40 @@ TickEntry from_git_tick(const FolderRecord &record, LifecycleWorld &world) {
     return entry;
 }
 
+// overlayTick: a snapshot when the upper changed since the last one. A failed
+// one is reported and does not end the pass: the reaper needs no snapshot.
+std::expected<TickEntry, IoError> overlay_tick(LifecycleWorld &world, FolderRecord &record) {
+    TickEntry entry;
+    entry.present = true;
+    entry.text["id"] = record.id;
+    entry.text["kind"] = std::string(kOverlayKind);
+    if (auto took = take_overlay_snapshot(world, record); !took) {
+        if (took.error().errno_value == ETIMEDOUT) {
+            return std::unexpected(took.error());
+        }
+        const std::string why = go_error_text(took.error());
+        folder_record_attrs(world, Level::Error, "folder snapshot failed; the previous one stays",
+                            {Attr::str("folder", record.id), Attr::str("project", record.project), Attr::str("error", why)});
+        entry.text["snapshot_error"] = why;
+    }
+    if (record.snapshot) {
+        entry.text["snapshot"] = record.snapshot->dir;
+    }
+    return entry;
+}
+
 std::expected<TickEntry, IoError> tick_after(LifecycleWorld &world, FolderRecord record, double hours,
                                             std::int64_t now_ns) {
-    TickEntry entry = from_git_tick(record, world);
+    TickEntry entry;
+    if (overlay_kind(record)) {
+        auto ticked = overlay_tick(world, record);
+        if (!ticked) {
+            return std::unexpected(ticked.error());
+        }
+        entry = std::move(*ticked);
+    } else {
+        entry = from_git_tick(record, world);
+    }
     if (entry.text.contains("error")) {
         if (entry.error_cause) {
             return std::unexpected(*entry.error_cause);
@@ -292,7 +309,7 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
         entry.lost = again->lost;
         return entry;
     }
-    if (record->pending && record->pending->op != "shadow") {
+    if (record->pending && record->pending->op != "shadow" && record->pending->op != "snapshot") {
         TickEntry busy;
         busy.present = true;
         busy.text["id"] = record->id;
@@ -317,12 +334,21 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
     const std::string why = folder_lost_reason(*record);
     if (!why.empty()) {
         if (overlay_kind(*record)) {
-            const OverlayRestore restored = overlay_restore_lost(*record, why);
+            auto restored = overlay_restore_lost(world, *record, why);
+            if (!restored) {
+                return std::unexpected(restored.error());
+            }
             TickEntry entry;
             entry.present = true;
-            entry.text["id"] = restored.id;
-            entry.text["kind"] = restored.kind;
-            entry.text["restore"] = restored.restore;
+            entry.text["id"] = record->id;
+            entry.text["action"] = restored->action;
+            if (restored->restored) {
+                entry.has_restored = true;
+                entry.restored = restored->restored;
+            } else {
+                entry.text["reason"] = restored->reason;
+                entry.text["store"] = restored->store;
+            }
             return entry;
         }
         auto ran = restore_lost(world.layout, *record, why, {});
@@ -350,7 +376,7 @@ std::expected<TickEntry, IoError> folder_tick_one(LifecycleWorld &world, std::st
         return entry;
     }
     // 7ea5363: no repository, nothing to tick. Not an error and not an entry.
-    if (!has_repository(*record)) {
+    if (!overlay_kind(*record) && !has_repository(*record)) {
         TickEntry none;
         none.present = false;
         return none;

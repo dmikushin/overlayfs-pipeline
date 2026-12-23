@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <sys/stat.h>
+
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -67,6 +69,16 @@ std::expected<std::string, IoError> overlay_gitfile_mask(const std::string &uppe
 
 /// noSymFollow(mountpoint): the argv Go builds.
 std::vector<std::string> no_sym_follow(std::string_view mountpoint);
+
+/// lowerLayerOf: the lower that shows REL when the upper hides nothing, "" when
+/// none does.
+std::expected<std::string, IoError> lower_layer_of(const std::vector<std::string> &lowers, std::string_view rel);
+
+/// lstatNoFollow. No component of REL is followed.
+std::expected<struct stat, IoError> lstat_no_follow(const std::string &root, std::string_view rel);
+
+/// overlayOpaqueFD of the directory PATH: the marker file or an opaque xattr.
+std::expected<bool, IoError> overlay_dir_opaque(const std::string &path);
 
 bool under_build_dir(std::string_view rel, const std::vector<std::string> &builds);
 
