@@ -591,6 +591,13 @@ func absolute(path string) bool {
 	return filepath.IsAbs(path) && filepath.Clean(path) == path && path != "/"
 }
 
+// deadlinePassed: ERR of a call bounded by CTX is the bound expiring. A
+// connection carries the context's own deadline, and either timer may fire
+// first: the connection's timeout comes while ctx.Err() is still nil.
+func deadlinePassed(ctx context.Context, err error) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded)
+}
+
 // dial connects to the plugin and checks the socket exists first, so a
 // stopped plugin is reported as such instead of as an RPC failure.
 func dial(cfg *Config) (Snapshotter, func(), error) {
@@ -604,9 +611,7 @@ func dial(cfg *Config) (Snapshotter, func(), error) {
 	probeCtx, cancel := context.WithTimeout(context.Background(), cfg.readonlyPluginTimeout())
 	defer cancel()
 	if err := probeSnapshotter(probeCtx, cfg.Socket); err != nil {
-		// The connection carries the context's own deadline, and either timer may
-		// fire first: the read's timeout is the same bound expiring.
-		if errors.Is(probeCtx.Err(), context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		if deadlinePassed(probeCtx, err) {
 			return nil, nil, fmt.Errorf("plugin unresponsive: Stat timed out after %d s", int(cfg.readonlyPluginTimeout().Seconds()))
 		}
 		return nil, nil, fmt.Errorf("connect to plugin %s: %w", cfg.Socket, err)
@@ -632,7 +637,7 @@ func (r readOnly) bound(ctx context.Context, op string, call func(context.Contex
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	err := call(ctx)
-	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if err != nil && deadlinePassed(ctx, err) {
 		return fmt.Errorf("plugin unresponsive: %s timed out after %d s", op, int(r.timeout.Seconds()))
 	}
 	return err
