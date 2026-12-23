@@ -187,11 +187,26 @@ void trace_job(const std::string &path, const char *event, const std::string &wh
 }
 
 /// A child in a session of its own that does not end on SIGTERM or SIGINT; its
-/// stdin, stdout and stderr are /dev/null, as exec.Cmd's.
+/// stdin, stdout and stderr are /dev/null, as exec.Cmd's. Returns once the child
+/// has exec'd, as exec.Cmd.Start; -1 when it could not.
 pid_t start_stubborn_child() {
+    int status[2] = {-1, -1};
+    if (::pipe2(status, O_CLOEXEC) != 0) {
+        return -1;
+    }
     const pid_t child = ::fork();
     if (child != 0) {
-        return child;
+        // The exec closes the child's end; a byte says that it failed.
+        ::close(status[1]);
+        char failed = 0;
+        ssize_t got = child < 0 ? 1 : 0;
+        while (child > 0 && (got = ::read(status[0], &failed, 1)) < 0 && errno == EINTR) {
+        }
+        ::close(status[0]);
+        if (child > 0 && got != 0) {
+            (void)::waitpid(child, nullptr, 0);
+        }
+        return got == 0 ? child : -1;
     }
     ::setsid();
     sigset_t none;
@@ -202,6 +217,7 @@ pid_t start_stubborn_child() {
         ::dup2(null, fd);
     }
     ::execl("/bin/sh", "/bin/sh", "-c", "trap \"\" TERM INT; exec sleep 600", static_cast<char *>(nullptr));
+    (void)!::write(status[1], "x", 1);
     ::_exit(127);
 }
 
