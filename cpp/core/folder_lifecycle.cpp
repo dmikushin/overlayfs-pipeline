@@ -1246,18 +1246,27 @@ std::expected<void, IoError> remove_via_folder_job(LifecycleWorld &world, const 
     return {};
 }
 
+} // namespace
+
 std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id) {
     for (const std::string &path : {join_path(folder_state_dir(layout), std::string(id) + ".requests"),
                                     folder_job_lock_path(layout, id), folder_lock_path(layout, id)}) {
-        if (auto removed = remove_file(path); !removed) {
-            return std::unexpected(fail(removed.error().errno_value, "folder " + std::string(id) + ": remove " + path +
-                                                                       ": " + removed.error().to_string()));
+        // os.Remove: a directory's rmdir error is the one it returns.
+        if (::unlink(path.c_str()) == 0) {
+            continue;
+        }
+        int err = errno;
+        if (::rmdir(path.c_str()) == 0) {
+            continue;
+        }
+        err = errno != ENOTDIR ? errno : err;
+        if (err != ENOENT) {
+            return std::unexpected(IoError(err, "folder " + std::string(id) + ": remove " + path + ": " +
+                                                    "remove " + path + ": " + go_errno_text(err)));
         }
     }
     return {};
 }
-
-} // namespace
 
 std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record) {
     return stop_mount_units_impl(layout, record);
@@ -1721,13 +1730,7 @@ std::expected<void, IoError> finish_remove(LifecycleWorld &world, const FolderRe
         return drop_view_for_remove(world, folder);
     };
     host.snapshots_dir = record.kind == "overlay" ? overlay_snapshots_dir(world, record) : std::string();
-    if (auto removed = remove_folder(world.layout, record, host); !removed) {
-        return removed;
-    }
-    // forgetFolder is folder.go, after the record-removed kill and before the
-    // journal goes. remove_folder already removed the journal; the locks are
-    // dropped here so a finished remove does not leave them.
-    return forget_folder(world.layout, record.id);
+    return remove_folder(world.layout, record, host);
 }
 
 std::expected<void, IoError> undo_create(LifecycleWorld &world, const FolderRecord &record) {
@@ -1920,9 +1923,6 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
     host.snapshots_dir = record->kind == "overlay" ? overlay_snapshots_dir(world, *record) : std::string();
     if (auto removed = remove_folder(world.layout, *record, host); !removed) {
         return removed;
-    }
-    if (auto forgot = forget_folder(world.layout, record->id); !forgot) {
-        return forgot;
     }
     folder_info_record(world, "folder removal recovered: finished from its journal",
                        {{"folder", std::string(id)}});

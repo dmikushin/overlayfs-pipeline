@@ -7,6 +7,7 @@ Every scenario creates its own config, backend, socket, state and view under
 a private /dev/shm/bs-* directory, starts its own `serve`, stops it, and the
 directory is removed afterwards. Nothing outside that directory is touched.
 """
+import hashlib
 import re
 import shlex
 import json
@@ -2207,6 +2208,7 @@ def fuse_mounts_under(root):
 HERE = Path(__file__).resolve().parent
 # Every family of kill points and the scenario that kills at each of its
 # points (it reads its points from `journal-points`, never from a copy).
+# A family with several names has a scenario for each kind of folder.
 KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'store-boot': 'review_r7_boot_reset', 'store-adoption': 'review_r7_loss_journal',
                 'restore': 'review_r7_restore_state_persists',
@@ -2217,7 +2219,8 @@ KILL_DRIVERS = {'store-recovery': 'review_r7_recovery_kill_points',
                 'folder-rechain': 'folder_rechain_kill_points',
                 'folder-create': 'folder_create_kill_points',
                 'verify-folder': 's4_verify_kill_points',
-                'folder-remove': 'folder_remove_kill_points', 'folder-restore': 'folder_restore_kill_points',
+                'folder-remove': ('folder_remove_kill_points', 'overlay_folder_kill_points'),
+                'folder-restore': ('folder_restore_kill_points', 'overlay_folder_kill_points'),
                 'overlay-up': 'overlay_up_kill_points',
                 # The one point left of daemon-pins after b123e73 deleted collectPins: receiveModules'
                 # update-ref of a submodule's mirror (R4 store points, as the family was when it was written).
@@ -2307,19 +2310,75 @@ def source_destructive_sites():
     return sites
 
 
+def list_rows(path, fields):
+    """The rows of a reviewer-signed list, whatever its signature covers: [[field...]]."""
+    rows = [line.split('\t') for line in path.read_text().splitlines() if line.strip() and not line.startswith('#')]
+    assert all(len(r) == fields for r in rows), f'{path.name}: not {fields} tab-separated fields: {[r for r in rows if len(r) != fields][:3]}'
+    return rows
+
+
 def signed_list(path, fields):
     """The entries of a reviewer-signed list: (signer, [fields...]). An
-    unsigned or empty list is a failure, so R4 and B6 cannot pass by default."""
+    unsigned or empty list is a failure, so R4 and B6 cannot pass by default;
+    so is one whose last signature does not cover its rows."""
     assert path.exists(), f'{path.name} is missing; R4/B6 are undecidable without it'
-    signer, rows = '', []
+    rows = list_rows(path, fields)
+    signer, text, block, said = '', [], [], []
     for line in path.read_text().splitlines():
         if line.startswith('# signed-by:'):
-            signer = line.split(':', 1)[1].strip()
-        elif line.strip() and not line.startswith('#'):
-            row = line.split('\t')
-            assert len(row) == fields, f'{path.name}: expected {fields} tab-separated fields: {line!r}'
-            rows.append(row)
+            signer, said, block, below = line.split(':', 1)[1].strip(), block, [], len(text)
+        elif line.startswith('#'):
+            block.append(line[1:].strip())
+        elif line.strip():
+            text.append(line)
+    if not signer:
+        return signer, rows
+    # The last signature covers the rows it states, and all of them stand above it: `rows=N sha256=HEX` on its
+    # signed-by line (HEX: the start, 12 digits or more, of the digest of the rows), or, in the signatures made
+    # before that form, the first "N rows" of the block it ends. Only the first form notices a changed row.
+    digest = hashlib.sha256('\n'.join(text).encode()).hexdigest()
+    now = f'rows={len(rows)} sha256={digest[:12]}'
+    assert below == len(rows), f'{path.name}: {len(rows) - below} rows stand below the last signature ({signer}): not signed'
+    exact = re.search(r'\brows=(\d+) sha256=([0-9a-f]{12,64})$', signer)
+    if exact:
+        assert int(exact[1]) == len(rows) and digest.startswith(exact[2]), \
+            f'{path.name}: the last signature ({signer}) is not of these rows; they are {now}'
+        signer = signer[:exact.start()].strip()
+    else:
+        # From the last "Signed by" on: notes of unsigned slices before it state counts of their own.
+        start = max((i for i, l in enumerate(said) if re.match(r'(Re-)?[Ss]igned by ', l)), default=0)
+        count = re.search(r'\b(\d+) rows\b', ' '.join(said[start:]))
+        assert count, f'{path.name}: the last signature ({signer}) does not say how many rows it covers; they are {now}'
+        assert int(count[1]) == len(rows), \
+            f'{path.name}: the last signature ({signer}) covers {count[1]} rows, the file has {len(rows)}; they are {now}'
     return signer, rows
+
+
+@scenario
+@via_identical
+def r4_signature_covers_its_rows(tmp):
+    """signed_list refuses a list whose rows its last signature does not cover: a row below the signature, a row added above it, a row changed under a digest, a signature without a count."""
+    path = Path(tmp) / 'list.txt'
+
+    def read(*lines):
+        path.write_text('\n'.join(lines) + '\n')
+        try:
+            return signed_list(path, 2)[0]
+        except AssertionError as e:
+            return 'refused: ' + str(e)
+    a, b = 'a\t1', 'b\t2'
+    counted = ('# Slice x (unsigned): 9 rows', '# Signed by the R review (main 12): 2 rows for', '# 2 functions.', '# signed-by: R 1')
+    assert read(a, b, *counted) == 'R 1', read(a, b, *counted)
+    assert read(a, b, a, *counted).endswith('covers 2 rows, the file has 3; they are ' + read(a, b, a, *counted).rsplit('are ', 1)[1])
+    assert '1 rows stand below' in read(a, *counted, b)
+    assert 'does not say how many rows' in read(a, b, '# Signed by R.', '# signed-by: R 1')
+    digest = read(a, b, '# signed-by: R 1').rsplit('are ', 1)[1]
+    exact = '# signed-by: R 1 ' + digest
+    assert read(a, b, exact) == 'R 1', read(a, b, exact)
+    assert 'is not of these rows' in read(a, 'b\t3', exact) and 'is not of these rows' in read(a, b, a, exact)
+    assert read(a, b, exact, '# a note') == 'R 1'
+    assert read(a, b) == ''
+    print('PASS: R4: a signature covers exactly the rows it states', flush=True)
 
 
 @scenario
@@ -2341,7 +2400,7 @@ def r4_journal_points_exported(tmp):
     # A family is killed through kill_points('<family>') (the kill-point drivers) or, for a point of its own that
     # is not a whole driver (daemon-pins: modules-ref-created, killed by the up in review_r4_store_kill_points),
     # by a kill at that point's name.
-    for family, driver in KILL_DRIVERS.items():
+    for family, driver in ((f, d) for f, ds in KILL_DRIVERS.items() for d in ([ds] if isinstance(ds, str) else ds)):
         src = inspect.getsource(by_name[driver])
         assert f"kill_points('{family}')" in src or any(f"'{p}'" in src for p in kill_points(family)), \
             f'{driver} does not kill at the exported {family} points'
@@ -2409,7 +2468,7 @@ def b6_lifecycle_table(tmp):
     """B6: every path and mount the engine creates over a folder's whole life matches the reviewer-signed
     tests/lifecycle-table.txt (pattern, owner, lifetime, reclaim). The signature is checked last, so an unsigned
     table still shows which paths its rows cover."""
-    signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
+    rows = list_rows(HERE / 'tests/lifecycle-table.txt', 4)
     # tests/folder_acceptance.py --only b6life runs a folder's life against a service of the disposable users of
     # $FOLDER_SVC (sudo; $FOLDER_FUSE and $FOLDER_BWRAP as folder_create_kill_points): create, commit, rechain,
     # shadow and tick, restore after a store loss, release, idle reap; a picture after each step. Every path and
@@ -2442,6 +2501,7 @@ def b6_lifecycle_table(tmp):
         print(f'B6: {what}: {len(life["seen"])} paths {len(life["mounts"])} mounts; unmatched {len(loose)}', flush=True)
         assert not loose, f'{len(loose)} paths or mounts of the {what} outside the lifecycle table, e.g. {loose[:5]}'
         print(f'PASS: B6: every one of {len(life["seen"])} paths and {len(life["mounts"])} mounts of the {what} is in a row of the table', flush=True)
+    signer, rows = signed_list(HERE / 'tests/lifecycle-table.txt', 4)
     assert signer and rows, f'tests/lifecycle-table.txt is not signed by a reviewer (signed-by: {signer!r}, {len(rows)} entries)'
     print(f'PASS: B6: the lifecycle table is signed by {signer}', flush=True)
 
@@ -2883,6 +2943,19 @@ def folder_restore_kill_points(tmp):
     points = folder_kill_driver(tmp, 'folder-restore', kill_points('folder-restore'), 'folder_acceptance.py', 'restorekill', 'kill_restore_',
                                 '/dev/shm/slice-folder/acc-it-restore-%d' % os.getpid())
     print(f'PASS: folder restore killed at {len(points)} points, each finished by the next daemon start', flush=True)
+
+
+@scenario
+@via_identical
+def overlay_folder_kill_points(tmp):
+    """R4 for an overlay folder (O4): its restore after a store loss SIGKILLed at each exported point of family
+    folder-restore ends restored from its snapshot and says what was lost, its release at each point of family
+    folder-remove leaves nothing, its snapshot included. Runs tests/folder_acceptance.py --only overlaydur, the rest
+    of the overlay folders' durability acceptance with it."""
+    restore, remove = kill_points('folder-restore'), kill_points('folder-remove')
+    folder_kill_driver(tmp, 'folder-restore and folder-remove', ['restore_' + p for p in restore] + ['remove_' + p for p in remove],
+                       'folder_acceptance.py', 'overlaydur', 'overlaydur_', '/dev/shm/slice-folder/acc-it-overlaydur-%d' % os.getpid())
+    print(f'PASS: overlay folder restore killed at {len(restore)} points and release at {len(remove)}, each finished by the next pass', flush=True)
 
 
 @scenario

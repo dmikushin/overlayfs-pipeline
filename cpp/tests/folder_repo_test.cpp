@@ -231,6 +231,15 @@ TEST(FolderRepo, SanitizeKeepsRightFiles) {
         ASSERT_NO_FATAL_FAILURE(sanitize());
         ASSERT_EQ(::stat(path.c_str(), &after), 0);
         EXPECT_EQ(after.st_mode & 07777, 0600u);
+
+        // The mode is the writer's, not what the umask leaves of it.
+        write_file(path, wrong);
+        const mode_t umask_before = ::umask(0277);
+        const auto done = ws::sanitize_folder_repo(repo, "/hooks");
+        ::umask(umask_before);
+        ASSERT_TRUE(done.has_value()) << done.error().to_string();
+        ASSERT_EQ(::stat(path.c_str(), &after), 0);
+        EXPECT_EQ(after.st_mode & 07777, 0600u);
     }
 }
 

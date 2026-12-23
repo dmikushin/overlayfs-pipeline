@@ -198,6 +198,7 @@ uppers/<journaled>	the legacy worktree client (the upper of a name whose adopt j
 uppers/<journaled>/**	as uppers/<registered>/**	with its upper dir	with its upper dir (same reclaim)
 state/folders	folder.go:saveFolder, folder.go:folderStateDir (every record, journal and request file of a folder makes it)	pipeline lifetime (it stays when the last folder goes)	never (directory)
 state/folders/*.json	folder.go:saveFolder (folderCreate and every record change)	create to release or reap	folder_shadow.go:removeFolder (release, reaper); folder.go:undoCreate (a failed create); after a kill: folder.go:folderRecover -> recoverCreate / folder_shadow.go:recoverRemove (recoveryPass, daemon start)
+state/folders/*.create	folder.go:saveCreateJournal (folderCreate, before anything else of the folder; once more with the base's generation)	one create	folder.go:folderCreate (the record is saved) or undoCreate (it failed); after a kill folder.go:folderRecover -> recoverCreate (recoveryPass, daemon start)
 state/folders/*.rechain	folder.go:saveJournal (folderRechain)	one rechain	folder.go:finishRechain or rollBackRechain; after a kill folder.go:folderRecover (recoverOne)
 state/folders/*.remove	folder_shadow.go:removeFolder (writeAtomic before its first step)	one release or reap	removeFolder at its end; after a kill folder.go:folderRecover -> folder_shadow.go:recoverRemove
 state/folders/*.restore	folder_shadow.go:saveRestoreJournal (folderRestoreLost, after a store loss)	one restore	folder_shadow.go:finishRestore, folderRestoreLost; after a kill folder.go:folderRecover
@@ -333,3 +334,5 @@ backend/folders/*/upper.restore.partial/**	fork fuse-overlayfs (restore=)	with u
 # KNOWN GAP, not covered: state/folders/*.create (folder.go:saveCreateJournal) has no row. b43f6825 deleted it with the
 # adopt rows although folderCreate still writes it; the gate's pictures are taken after the create, so it stays green.
 # signed-by: Dario agent (reviewer SIGN126, subagent of a94bc19d64b2d82c2) 2026-12-23 6dfd4019
+# Slice MINOR (UNSIGNED: no signature above covers this row) added state/folders/*.create, the gap SIGN126 names; the
+# life of b6_lifecycle_table now holds a create killed at folder-create-journaled, whose picture needs the row.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -180,6 +181,17 @@ func TestSanitizeKeepsRightFiles(t *testing.T) {
 		must(t, err)
 		if st.Mode().Perm() != 0600 {
 			t.Errorf("%s keeps mode %v", rel, st.Mode())
+		}
+		// The mode is the writer's, not what the umask leaves of it.
+		must(t, os.WriteFile(path, wrong, 0600))
+		umask := syscall.Umask(0277)
+		err = sanitizeFolderRepo(repo, "/hooks")
+		syscall.Umask(umask)
+		must(t, err)
+		st, err = os.Stat(path)
+		must(t, err)
+		if st.Mode().Perm() != 0600 {
+			t.Errorf("%s under umask 0277 has mode %v", rel, st.Mode())
 		}
 	}
 }

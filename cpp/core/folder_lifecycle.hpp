@@ -398,6 +398,11 @@ std::expected<void, IoError> recover_remove(LifecycleWorld &world, std::string_v
 /// folder_shadow, and this pass must not finish or delete that journal.
 std::expected<void, IoError> recover_folder_journals(LifecycleWorld &world, std::string_view id);
 
+/// forgetFolder: the agent request list, the job lock and, last, the folder
+/// lock, which the caller holds. In removeFolder and undoCreate, before the
+/// journal goes.
+std::expected<void, IoError> forget_folder(const Layout &layout, std::string_view id);
+
 /// stopFolderMount (folder.go:1106): stop the folder's tree and repository
 /// mount units through hostCtl. "not loaded" counts as stopped.
 std::expected<void, IoError> stop_folder_mount_units(const Layout &layout, const FolderRecord &record);

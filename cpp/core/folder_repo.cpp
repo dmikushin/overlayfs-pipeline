@@ -307,6 +307,11 @@ std::expected<void, IoError> write_file_nofollow(std::string_view root, std::str
         }
         off += static_cast<std::size_t>(n);
     }
+    if (::fchmod(file.get(), perm) != 0) { // the umask cut PERM at the open
+        const int err = errno;
+        ::unlinkat(dir.get(), std::string(tmp_name).c_str(), 0);
+        return std::unexpected(fail(err, "chmod " + std::string(tmp_name) + ": " + std::strerror(err)));
+    }
     if (::fsync(file.get()) != 0) {
         ::unlinkat(dir.get(), std::string(tmp_name).c_str(), 0);
         return std::unexpected(fail(errno, "fsync " + std::string(tmp_name)));

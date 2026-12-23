@@ -31,6 +31,9 @@ bool snapserve_open_delay(std::string_view, const std::function<bool()> &) { ret
 
 void job_gate(std::string_view, std::string_view) {}
 
+JobTrace::JobTrace(std::string_view, std::string_view, std::string_view) {}
+JobTrace::~JobTrace() = default;
+
 void die_store(std::string_view) noexcept {}
 
 std::string test_hook(std::string_view) { return {}; }

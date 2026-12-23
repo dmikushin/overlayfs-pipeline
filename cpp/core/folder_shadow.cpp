@@ -8,6 +8,7 @@
 #include "core/folder_shadow.hpp"
 
 #include "core/folder_gitstate.hpp"
+#include "core/folder_lifecycle.hpp"
 #include "core/audit.hpp"
 #include "core/child_env.hpp"
 #include "core/sysx.hpp"
@@ -1486,6 +1487,11 @@ std::expected<void, IoError> remove_folder(const Layout &layout, const FolderRec
         }
     }
     WS_KILL_POINT("folder-remove-record-removed");
+    // Before the journal: when this fails, the recovery finds the journal and
+    // removes again.
+    if (auto forgot = forget_folder(layout, folder.id); !forgot) {
+        return forgot;
+    }
     return remove_folder_remove_journal(layout, folder.id);
 }
 

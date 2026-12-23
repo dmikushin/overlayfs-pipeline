@@ -370,30 +370,22 @@ std::expected<LockfileView, IoError> read_locks(std::string_view lockfile) {
 
 } // namespace
 
-std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string> &argv) {
-    if (argv.empty() || argv[0].empty()) {
-        return std::unexpected(fail(EINVAL, "folder_fuse: spawn_scrubbed called with an empty argv"));
-    }
-    // The child sets its stdout and stderr up, chdirs to /, gets the scrubbed
-    // environment and closes every descriptor above 2 before the exec (R13:
-    // in its own session, as Go's sessionCommand's Setsid, via sysx). Stdin
-    // stays the inherited one: the daemon mounts before it daemonizes.
-    // This process's environment, scrubbed as folderMount's unix.Exec third
-    // argument: it lacks the test variables a release daemon must not see.
+namespace {
+
+/// This process's environment, scrubbed as folderMount's unix.Exec third
+/// argument: it lacks the test variables a release daemon must not see.
+std::vector<std::string> scrubbed_environment() {
     std::vector<std::string> environment;
     if (environ != nullptr) {
         for (char **p = environ; *p != nullptr; ++p) {
             environment.emplace_back(*p);
         }
     }
-    const std::vector<std::string> scrubbed = scrub_env(environment);
-    auto spawned = sysx::spawn_scrubbed_session(argv, scrubbed);
-    if (!spawned) {
-        const int err = spawned.error();
-        const char *what = (err == ENOMEM || err == EAGAIN) ? "fork" : "pipe2";
-        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + go_errno_text(err) + ")"));
-    }
-    const pid_t child = static_cast<pid_t>(spawned->pid);
+    return scrub_env(environment);
+}
+
+std::expected<SpawnResult, IoError> wait_output(ovl::sys::Spawned &spawned) {
+    const pid_t child = static_cast<pid_t>(spawned.pid);
     SpawnResult result;
     int status = 0;
     // Read both pipes. A single-pipe read deadlocks if the other fills. Go's
@@ -402,7 +394,7 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
     for (;;) {
         // spawned's descriptors are released here: the child's end of each only
         // closes if this process drops it, and both EOFs mark the child's exit.
-        ovl::sys::UniqueFd *fds[2] = {&spawned->stdout_read, &spawned->stderr_read};
+        ovl::sys::UniqueFd *fds[2] = {&spawned.stdout_read, &spawned.stderr_read};
         std::string *into[2] = {&result.out, &result.err};
         pollfd pfds[2] = {};
         nfds_t n = 0;
@@ -424,8 +416,8 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
             const int err = errno;
             ::kill(child, SIGKILL);
             ::waitpid(child, &status, 0);
-            spawned->stdout_read.reset();
-            spawned->stderr_read.reset();
+            spawned.stdout_read.reset();
+            spawned.stderr_read.reset();
             return std::unexpected(fail(err, "folder_fuse: poll of pid " + std::to_string(child) + " failed"));
         }
         for (nfds_t i = 0; i < n; ++i) {
@@ -455,6 +447,75 @@ std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string
         result.exit_code = WEXITSTATUS(status);
     }
     return result;
+}
+
+/// exec.LookPath: NAME with a slash is itself, else the first $PATH entry with
+/// an executable. The error is *exec.Error's text.
+std::expected<std::string, std::string> look_path(const std::string &name) {
+    if (name.find('/') != std::string::npos) {
+        return name;
+    }
+    const char *value = std::getenv("PATH");
+    std::string_view dirs = value != nullptr ? value : "";
+    for (bool more = !dirs.empty(); more;) {
+        const std::size_t colon = dirs.find(':');
+        const std::string path = go_join(std::string(dirs.substr(0, colon)), name);
+        more = colon != std::string_view::npos;
+        dirs.remove_prefix(more ? colon + 1 : 0);
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode) ||
+            ::faccessat(AT_FDCWD, path.c_str(), X_OK, AT_EACCESS) != 0) {
+            continue;
+        }
+        if (!path.starts_with('/')) {
+            return std::unexpected("exec: " + go_quote(name) +
+                                   ": cannot run executable found relative to current directory");
+        }
+        return path;
+    }
+    return std::unexpected("exec: " + go_quote(name) + ": executable file not found in $PATH");
+}
+
+} // namespace
+
+std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string> &argv) {
+    if (argv.empty() || argv[0].empty()) {
+        return std::unexpected(fail(EINVAL, "folder_fuse: spawn_scrubbed called with an empty argv"));
+    }
+    // The child sets its stdout and stderr up, chdirs to /, gets the scrubbed
+    // environment and closes every descriptor above 2 before the exec (R13:
+    // in its own session, as Go's sessionCommand's Setsid, via sysx). Stdin
+    // stays the inherited one: the daemon mounts before it daemonizes.
+    auto spawned = sysx::spawn_scrubbed_session(argv, scrubbed_environment());
+    if (!spawned) {
+        const int err = spawned.error();
+        const char *what = (err == ENOMEM || err == EAGAIN) ? "fork" : "pipe2";
+        return std::unexpected(fail(err, std::string("folder_fuse: ") + what + " failed (" + go_errno_text(err) + ")"));
+    }
+    return wait_output(*spawned);
+}
+
+std::expected<SpawnResult, IoError> run_session_command(const std::vector<std::string> &argv, bool combined) {
+    SpawnResult result;
+    auto path = look_path(argv.at(0));
+    if (!path) {
+        result.start_error = path.error();
+        return result;
+    }
+    auto spawned = sysx::spawn_piped_session_env(*path, {argv.begin() + 1, argv.end()}, scrubbed_environment(), {}, combined);
+    if (!spawned) {
+        result.start_error = "fork/exec " + *path + ": " + go_errno_text(spawned.error());
+        return result;
+    }
+    spawned->stdin_write.reset();
+    return wait_output(*spawned);
+}
+
+std::string go_run_error(const SpawnResult &ran) {
+    if (!ran.start_error.empty()) {
+        return ran.start_error;
+    }
+    return ran.exit_code == 0 ? std::string() : go_exit_text(ran.exit_code);
 }
 
 namespace {

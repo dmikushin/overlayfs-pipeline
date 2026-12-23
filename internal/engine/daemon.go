@@ -991,7 +991,7 @@ func pluginAnswers(ctx context.Context, cfg *Config) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+	if deadlinePassed(callCtx, err) && ctx.Err() == nil {
 		return fmt.Errorf("daemon: plugin server %s did not answer a Stat within request_timeout_seconds=%d (it accepts but its store is not serving)", cfg.Socket, cfg.RequestTimeoutSeconds)
 	}
 	var op *net.OpError

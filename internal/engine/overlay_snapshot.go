@@ -253,6 +253,10 @@ func newOverlaySnapshot(ctx context.Context, cfg *Config, r *folderRecord) error
 // is short is refused before the copy, not filled by it.
 func overlaySnapshotJob(r *folderRecord, fov string, minFree uint64, out io.Writer) error {
 	dir := r.Pending.Dir
+	if !filepath.IsAbs(dir) {
+		// Everything beside it is removed: never beside the working directory.
+		return fmt.Errorf("folder %s: the pending snapshot names no absolute directory: %q", r.ID, dir)
+	}
 	base := filepath.Dir(dir)
 	if err := os.MkdirAll(base, 0700); err != nil {
 		return err
@@ -593,11 +597,14 @@ func overlayRestoreLost(ctx context.Context, cfg *Config, r *folderRecord, why s
 		res.Kept = []string{"every change as of the snapshot of " + s.Taken}
 		res.Lost = []string{"changes made after the snapshot of " + s.Taken, "the trash"}
 	}
-	r.Pending = nil
-	if err := saveFolder(cfg, r); err != nil {
+	// The journal before the record: a kill between them leaves the restore
+	// pending, and its rerun names the snapshot. The other way round the rerun
+	// would find an upper and nothing pending, and report nothing lost.
+	if err := saveRestoreJournal(cfg, r.ID, &restoreJournal{Why: why, Restored: res}); err != nil {
 		return nil, err
 	}
-	if err := saveRestoreJournal(cfg, r.ID, &restoreJournal{Why: why, Restored: res}); err != nil {
+	r.Pending = nil
+	if err := saveFolder(cfg, r); err != nil {
 		return nil, err
 	}
 	killPoint("folder-restore-recorded")

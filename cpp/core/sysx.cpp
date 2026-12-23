@@ -254,6 +254,10 @@ spawn_piped_session_with_env(std::string_view program, const std::vector<std::st
             (void)written;
             ::_exit(127);
         }
+        // A caller may block signals (folder-job's canceller): not its child.
+        sigset_t none;
+        ::sigemptyset(&none);
+        (void)::pthread_sigmask(SIG_SETMASK, &none, nullptr);
         ::dup2(stdin_pipe[0], 0);
         ::dup2(stdout_pipe[1], 1);
         ::dup2(merge_stderr ? stdout_pipe[1] : stderr_pipe[1], 2);

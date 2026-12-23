@@ -7257,6 +7257,7 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
         return refuse("folder-job: folder " + record->id + " has no pending operation", kExitFailure);
     }
     const std::string &op = record->pending->op;
+    const testhook::JobTrace trace(cfg->path, record->id, op);
     testhook::job_gate(cfg->path, op);
     const auto job_failure = [&](const IoError &error, int code = kExitFailure) {
         if (error.exit_code > 0) {
@@ -7355,14 +7356,16 @@ int run_folder_unit(std::string_view command, const std::vector<std::string> &ar
     if (op == "snapshot") {
         auto done = overlay_snapshot_job(*record, fuse, static_cast<std::uint64_t>(cfg->min_free_bytes));
         if (!done) {
-            return job_failure(IoError(done.error().errno_value, go_error_text(done.error())));
+            done.error().text = go_error_text(done.error());
+            return job_failure(done.error());
         }
         write_fd(STDOUT_FILENO, *done);
         return 0;
     }
     if (op == "restore" && record->kind == "overlay") {
         if (auto done = overlay_restore_job(*record, fuse); !done) {
-            return job_failure(IoError(done.error().errno_value, go_error_text(done.error())));
+            done.error().text = go_error_text(done.error());
+            return job_failure(done.error());
         }
         return 0;
     }

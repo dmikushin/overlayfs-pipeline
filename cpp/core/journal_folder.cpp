@@ -2,11 +2,13 @@
 
 #include "core/journal_folder.hpp"
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/control_config.hpp"
+#include "core/control_protocol.hpp"
 #include "core/json_go.hpp"
 
 namespace ws {
@@ -1099,6 +1101,19 @@ const FolderFieldDef kFolderRecordFields[] = {
 };
 const FolderStruct kFolderRecordSchema{kFolderRecordFields, 25};
 
+const FolderFieldDef kSnapshotAnswerFields[] = {
+    {"ok", FolderFieldKind::Bool, "bool", nullptr},
+    {"error", FolderFieldKind::String, "string", nullptr},
+    {"entries", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"copied_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"reflinked_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"paused_us", FolderFieldKind::Int, "int64", nullptr},
+    {"total_us", FolderFieldKind::Int, "int64", nullptr},
+    {"mapped_flushed", FolderFieldKind::Bool, "bool", nullptr},
+    {"sockets", FolderFieldKind::StringSlice, "[]string", nullptr},
+};
+const FolderStruct kSnapshotAnswerSchema{kSnapshotAnswerFields, 9};
+
 std::string folder_json_value_word(const json::Value &value, bool number_with_text) {
     switch (value.kind()) {
     case json::Value::Kind::Null:
@@ -1121,16 +1136,16 @@ bool folder_numeric_type(std::string_view go_type) {
     return go_type == "int" || go_type == "int64" || go_type == "uint64";
 }
 
-std::string folder_field_type_error(const json::Value &value, std::string_view field_path,
+std::string folder_field_type_error(const json::Value &value, std::string_view root, std::string_view field_path,
                                     std::string_view go_type) {
     return "json: cannot unmarshal " + folder_json_value_word(value, folder_numeric_type(go_type)) +
-           " into Go struct field folderRecord." + std::string(field_path) + " of type " + std::string(go_type);
+           " into Go struct field " + std::string(root) + "." + std::string(field_path) + " of type " + std::string(go_type);
 }
 
-std::string folder_element_type_error(const json::Value &value, std::string_view field_path, std::size_t index,
-                                      std::string_view go_type) {
+std::string folder_element_type_error(const json::Value &value, std::string_view root, std::string_view field_path,
+                                      std::size_t index, std::string_view go_type) {
     return "json: cannot unmarshal " + folder_json_value_word(value, folder_numeric_type(go_type)) +
-           " into folderRecord." + std::string(field_path) + "." + std::to_string(index) + " of type " +
+           " into " + std::string(root) + "." + std::string(field_path) + "." + std::to_string(index) + " of type " +
            std::string(go_type);
 }
 
@@ -1180,8 +1195,9 @@ const FolderFieldDef *folder_find_field(const FolderStruct &schema, std::string_
     return nullptr;
 }
 
-bool validate_folder_struct(const json::Value &obj, const FolderStruct &schema, const std::string &path,
-                            std::string &error) {
+/// ROOT: the Go struct the document is decoded into, as its errors name it.
+bool validate_folder_struct(const json::Value &obj, std::string_view root, const FolderStruct &schema,
+                            const std::string &path, std::string &error) {
     for (const auto &[key, value] : obj.object()) {
         const FolderFieldDef *def = folder_find_field(schema, key);
         if (def == nullptr) {
@@ -1194,31 +1210,31 @@ bool validate_folder_struct(const json::Value &obj, const FolderStruct &schema, 
         switch (def->kind) {
         case FolderFieldKind::String:
             if (value.kind() != json::Value::Kind::String) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
             break;
         case FolderFieldKind::Int:
             if (value.kind() != json::Value::Kind::Int || !go_json_int64_takes(value.number_text())) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
             break;
         case FolderFieldKind::Uint64:
             if (value.kind() != json::Value::Kind::Int || !folder_uint64_takes(value.number_text())) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
             break;
         case FolderFieldKind::Bool:
             if (value.kind() != json::Value::Kind::Bool) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
             break;
         case FolderFieldKind::StringSlice:
             if (value.kind() != json::Value::Kind::Array) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
             for (std::size_t i = 0; i < value.array().size(); ++i) {
@@ -1227,17 +1243,17 @@ bool validate_folder_struct(const json::Value &obj, const FolderStruct &schema, 
                     continue;
                 }
                 if (item.kind() != json::Value::Kind::String) {
-                    error = folder_element_type_error(item, field_path, i, "string");
+                    error = folder_element_type_error(item, root, field_path, i, "string");
                     return false;
                 }
             }
             break;
         case FolderFieldKind::Struct:
             if (value.kind() != json::Value::Kind::Object) {
-                error = folder_field_type_error(value, field_path, def->go_type);
+                error = folder_field_type_error(value, root, field_path, def->go_type);
                 return false;
             }
-            if (!validate_folder_struct(value, *def->nested, field_path, error)) {
+            if (!validate_folder_struct(value, root, *def->nested, field_path, error)) {
                 return false;
             }
             break;
@@ -1270,10 +1286,64 @@ std::expected<FolderRecord, IoError> parse_folder_record_json(std::string_view b
                                                     " into Go value of type engine.folderRecord"});
     }
     std::string type_error;
-    if (!validate_folder_struct(*parsed, kFolderRecordSchema, "", type_error)) {
+    if (!validate_folder_struct(*parsed, "folderRecord", kFolderRecordSchema, "", type_error)) {
         return std::unexpected(IoError{EINVAL, type_error});
     }
     return record_from(*parsed, path);
+}
+
+std::expected<SnapshotAnswer, std::string> unmarshal_snapshot_answer(std::string_view bytes) {
+    if (std::string syntax = control::json_syntax_error(bytes); !syntax.empty()) {
+        return std::unexpected(std::move(syntax));
+    }
+    auto parsed = json::parse(bytes);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    SnapshotAnswer a;
+    if (parsed->is_null()) {
+        return a;
+    }
+    if (!parsed->is_object()) {
+        return std::unexpected("json: cannot unmarshal " + folder_json_value_word(*parsed, false) +
+                               " into Go value of type engine.snapshotAnswer");
+    }
+    std::string type_error;
+    if (!validate_folder_struct(*parsed, "snapshotAnswer", kSnapshotAnswerSchema, "", type_error)) {
+        return std::unexpected(std::move(type_error));
+    }
+    // The types are the schema's now. A key given twice: the last one counts.
+    for (const auto &[key, value] : parsed->object()) {
+        const FolderFieldDef *def = folder_find_field(kSnapshotAnswerSchema, key);
+        if (def == nullptr || (value.is_null() && def->kind != FolderFieldKind::StringSlice)) {
+            continue;
+        }
+        const std::string_view name = def->name;
+        const auto number = [&] { return std::strtoull(value.number_text().c_str(), nullptr, 10); };
+        if (name == "ok") {
+            a.ok = value.boolean();
+        } else if (name == "error") {
+            a.error = value.str();
+        } else if (name == "entries") {
+            a.entries = number();
+        } else if (name == "copied_bytes") {
+            a.copied_bytes = number();
+        } else if (name == "reflinked_bytes") {
+            a.reflinked_bytes = number();
+        } else if (name == "paused_us") {
+            a.paused_us = std::strtoll(value.number_text().c_str(), nullptr, 10);
+        } else if (name == "total_us") {
+            a.total_us = std::strtoll(value.number_text().c_str(), nullptr, 10);
+        } else if (name == "mapped_flushed") {
+            a.mapped_flushed = value.boolean();
+        } else {
+            a.sockets.clear();
+            for (const json::Value &item : value.array()) {
+                a.sockets.push_back(item.str());
+            }
+        }
+    }
+    return a;
 }
 
 } // namespace ws
