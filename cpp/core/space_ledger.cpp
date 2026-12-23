@@ -862,7 +862,7 @@ std::expected<SpaceJob, std::string> SpaceLedger::admit(const CancelContext *ctx
     auto [reserve, basis] = ledger_reservation(hooks_, kind, project);
     const uint64_t dev = hooks_.dev_of ? hooks_.dev_of(kind, project) : 0;
     std::unique_lock lock(lock_mutex());
-    const uint64_t id = ++next_id_;
+    const uint64_t id = ++state().next_id;
     SpaceJob job;
     job.id = id;
     job.kind = kind;
@@ -1071,7 +1071,7 @@ void SpaceLedger::publish() {
 SpaceLedgerSnapshot SpaceLedger::snapshot_locked() const {
     SpaceLedgerSnapshot out;
     out.state = state();
-    out.next_id = next_id_;
+    out.next_id = state().next_id;
     out.episode_starts = episode_starts_;
     out.episodes = episodes_;
     out.exhausted_seq = exhausted_seq_;

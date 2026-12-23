@@ -181,6 +181,30 @@ TEST(SpaceLoop, FolderPassSyncRemovesBookingsWhenNoRecordsRemain) {
     EXPECT_EQ(runner.live_jobs(), 0u);
 }
 
+// Every booking has an id of its own, whoever made it (start, a request, the
+// folder pass): folderCreated finds a request's booking by it. With a counter
+// each, a created folder's booking stayed "being created" and was never freed.
+TEST(SpaceLoop, ACreatedFoldersBookingGoesWithItsRecord) {
+    ws::test::TempDir dir;
+    Fixture f = make_fixture(dir);
+    ws::SpaceLoopRunner runner(ws::space_loop_start(f.inputs, f.sampler), f.inputs, f.sampler, "");
+    runner.sync_folders(); // adds f2's shadow booking
+    const std::size_t before = runner.live_jobs();
+    ASSERT_GT(before, 0u);
+    auto job = runner.admit(nullptr, "folder", "alpha", "new");
+    ASSERT_TRUE(job) << job.error();
+    runner.folder_created(*job, true);
+    const std::string records = f.root + "/state/folders/";
+    write_text(records + "new.json", folder_record("new", "alpha", 4096));
+    runner.sync_folders();
+    EXPECT_GE(runner.live_jobs(), before + 1);
+    for (const char *name : {"f1.json", "f2.json", "new.json"}) {
+        std::filesystem::remove(records + name);
+    }
+    runner.sync_folders();
+    EXPECT_EQ(runner.live_jobs(), 0u);
+}
+
 // Go's syncFolders broadcasts and publishes after every folder pass
 // (spaceloop.go syncFolders ends in l.cond.Broadcast(); l.mu.Unlock();
 // l.publish()), so a booking a reaped folder dropped is in the status view

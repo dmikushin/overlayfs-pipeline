@@ -29,6 +29,8 @@ bool snapserve_silent() { return false; }
 
 bool snapserve_open_delay(std::string_view, const std::function<bool()> &) { return true; }
 
+void job_gate(std::string_view, std::string_view) {}
+
 void die_store(std::string_view) noexcept {}
 
 std::string test_hook(std::string_view) { return {}; }

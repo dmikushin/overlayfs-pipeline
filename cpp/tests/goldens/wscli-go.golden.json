@@ -7717,6 +7717,236 @@
     "stdout": "",
     "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
   },
+  "rm-changes-bad-clean": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal number into Go struct field .folders.0.changes.clean of type bool\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-bad-error": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal array into Go struct field .folders.0.changes.error of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-bad-path-elem": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal number into .folders.0.changes.paths.1 of type string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-bad-paths": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders.0.changes.paths of type []string\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-bad-type": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"json: cannot unmarshal string into Go struct field .folders.0.changes of type engine.overlayChanges\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-clean": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 0,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-1\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+      "{\"argv\":[\"folder\",\"-op\",\"release\",\"-id\",\"folder-1\"]}\n"
+    ],
+    "stderr": "",
+    "stdout": "container c1 removed (unit overlayfs-workspace-c1.service); gits kept: p; folders deleted: folder-1\n",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n<--user><reset-failed><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-empty": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: retained changes would be deleted by removing it: folder folder-1: changes in its upper: ; pass --discard to delete them\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-file": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: retained changes would be deleted by removing it: folder folder-1: changes in its upper: who, d/x (deleted), a, b, c, and more; pass --discard to delete them\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-null": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: retained changes would be deleted by removing it: folder folder-1: no shadow records its state, so it cannot be proven clean; pass --discard to delete them\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
+  "rm-changes-unreadable": {
+    "disk": [
+      "bin/",
+      "bin/systemctl",
+      "bin/systemctl.log",
+      "bin/systemctl.units",
+      "state/",
+      "state/overlayfs-pipeline/",
+      "state/overlayfs-pipeline/workspaces/",
+      "state/overlayfs-pipeline/workspaces/c1.json",
+      "state/overlayfs-pipeline/workspaces/c1.lock",
+      "tmp/"
+    ],
+    "exit": 1,
+    "payloads": [],
+    "request": "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n",
+    "requests": [
+      "{\"argv\":[\"folder\",\"-op\",\"ls\",\"-json\"]}\n"
+    ],
+    "stderr": "time=TIME level=ERROR msg=\"workspace: container c1: retained changes would be deleted by removing it: folder folder-1: what it holds cannot be read: the folder is lost: <why>; pass --discard to delete them\" component=workspace op=workspace request=ID invocation=ID pid=PID exit=1\n",
+    "stdout": "",
+    "systemctl": "<--user><show><-p><ActiveState,SubState,MainPID,Result,ExecMainStatus,LoadState><overlayfs-workspace-c1.service>\n"
+  },
   "rm-dash-word": {
     "disk": [
       "tmp/"

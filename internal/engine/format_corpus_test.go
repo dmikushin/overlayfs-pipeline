@@ -447,9 +447,23 @@ func corpusFolderRecords(t *testing.T, cfg *Config) []formatRecord {
 	if err := saveFolder(cfg, minimal); err != nil {
 		t.Fatal(err)
 	}
+	// An overlay folder's record: its snapshot, the last failure and the
+	// pending operation's directory.
+	overlay := &folderRecord{ID: "fo", Project: "demo", OwnerUID: 1000, OwnerGID: 1000, Kind: overlayKindName,
+		Generation: "demo.1.dir-1", Lowers: []string{"demo.1.dir-1"}, View: "folder-fo-1", Views: 1,
+		Mount: filepath.Join(cfg.foldersDir(), "fo", "tree"), Parent: filepath.Join(cfg.foldersDir(), "fo"),
+		PathInContainer: "/src", Store: filepath.Join(cfg.Root, "folders", "fo"), MaxUpperBytes: 1 << 30, Created: formatCorpusFixedTime,
+		Pending: &folderPending{Op: "snapshot", Dir: filepath.Join(cfg.Projects, "private", "demo", "snapshots", "fo", "4")},
+		Snapshot: &overlaySnapshot{Dir: filepath.Join(cfg.Projects, "private", "demo", "snapshots", "fo", "3"), Taken: "2026-12-08T10:02:00.123456789Z",
+			State: strings.Repeat("a1", 32), Entries: 7, CopiedBytes: 1 << 40, ReflinkedBytes: 4096, PausedUS: 1500, MappedFlushed: true, Sockets: []string{"run/s"}},
+		SnapshotError: &overlaySnapshotError{At: "2026-12-08T10:03:00Z", Reason: "folder fo: its daemon could not snapshot the upper: <why> & \"where\""}}
+	if err := saveFolder(cfg, overlay); err != nil {
+		t.Fatal(err)
+	}
 	return []formatRecord{
 		corpusRec(t, "folder-record", "<state>/folders/<id>.json", folderRecordPath(cfg, "fj")),
 		corpusRec(t, "folder-record-minimal", "<state>/folders/<id>.json", folderRecordPath(cfg, "fk")),
+		corpusRec(t, "folder-record-overlay", "<state>/folders/<id>.json", folderRecordPath(cfg, "fo")),
 	}
 }
 

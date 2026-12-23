@@ -1,0 +1,579 @@
+[ls]
+exit=0
+stdout='a-fresh\tp\t<fixture>/run/a-fresh/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nb-snap\tp\t<fixture>/run/b-snap/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\t<time>\nc-failed\tp\t<fixture>/run/c-failed/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\n\tsnapshot failed\t<time>: folder x: no snapshot: "why"\twith a tab\nd-stale\tp\t<fixture>/run/d-stale/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\t<time> (stores into shared mappings may be missing)\n\tsnapshot failed\t<time>: folder x: no snapshot: "why"\twith a tab\ne-lost\tp\t<fixture>/run/e-lost/p\tbase=\thead=\tconflicts=0\tinactive\n\tlost\t<time>: no snapshot of its upper was taken before the loss (store: gone)\n\tsnapshot\tno snapshot yet\nf-restored\tp\t<fixture>/run/f-restored/p\tbase=\thead=\tconflicts=0\tinactive\n\trestored\t<time> onto p.1.dir-1: every change as of the snapshot of T\n\tlost\tchanges made after the snapshot of T\n\tlost\tthe trash\n\tsnapshot\t<time>\ng-gone\tp\t<fixture>/run/g-gone/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nh-pending\tp\t<fixture>/run/h-pending/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\t<time>\ni-file\tp\t<fixture>/run/i-file/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nj-gone\tp\t<fixture>/run/j-gone/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nk-copied\tp\t<fixture>/run/k-copied/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nl-below\tp\t<fixture>/run/l-below/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nm-mode\tp\t<fixture>/run/m-mode/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nn-attr\tp\t<fixture>/run/n-attr/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\no-opaque\tp\t<fixture>/run/o-opaque/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\np-build\tp\t<fixture>/run/p-build/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nq-keep\tp\t<fixture>/run/q-keep/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nr-many\tp\t<fixture>/run/r-many/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\ns-shut\tp\t<fixture>/run/s-shut/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\nt-unread\tp\t<fixture>/run/t-unread/p\tbase=\thead=\tconflicts=0\tinactive\n\tsnapshot\tno snapshot yet\n'
+stderr=''
+audit=''
+
+[ls-json]
+exit=0
+'{"agent_socket": "<fixture>/run/a-fresh/agent.sock", "base": "", "bind": {"source": "<fixture>/run/a-fresh", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "a-fresh", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/a-fresh/p", "owner_uid": <uid>, "parent": "<fixture>/run/a-fresh", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@a-fresh.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/b-snap/agent.sock", "base": "", "bind": {"source": "<fixture>/run/b-snap", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "b-snap", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/b-snap/p", "owner_uid": <uid>, "parent": "<fixture>/run/b-snap", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/x/3", "taken": "<time>", "state":"<digest>", "entries": 7, "copied_bytes": 12345678901, "reflinked_bytes": 4096, "paused_us": 1500, "mapped_flushed": true, "sockets": ["s/a", "s<b>"]}, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@b-snap.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/c-failed/agent.sock", "base": "", "bind": {"source": "<fixture>/run/c-failed", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "c-failed", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/c-failed/p", "owner_uid": <uid>, "parent": "<fixture>/run/c-failed", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": {"at": "<time>", "reason": "folder x: no snapshot: \\"why\\"\\twith a tab"}, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@c-failed.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/d-stale/agent.sock", "base": "", "bind": {"source": "<fixture>/run/d-stale", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "d-stale", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/d-stale/p", "owner_uid": <uid>, "parent": "<fixture>/run/d-stale", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/x/3", "taken": "<time>", "state":"<digest>", "entries": 7, "copied_bytes": 12345678901, "reflinked_bytes": 4096, "paused_us": 1500, "mapped_flushed": false}, "snapshot_error": {"at": "<time>", "reason": "folder x: no snapshot: \\"why\\"\\twith a tab"}, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@d-stale.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/e-lost/agent.sock", "base": "", "bind": {"source": "<fixture>/run/e-lost", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "error": "the folder is lost: no snapshot of its upper was taken before the loss"}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "e-lost", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": {"at": "<time>", "reason": "no snapshot of its upper was taken before the loss", "store": "gone"}, "materialized": null, "mount": "<fixture>/run/e-lost/p", "owner_uid": <uid>, "parent": "<fixture>/run/e-lost", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@e-lost.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/f-restored/agent.sock", "base": "", "bind": {"source": "<fixture>/run/f-restored", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "f-restored", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/f-restored/p", "owner_uid": <uid>, "parent": "<fixture>/run/f-restored", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": {"at": "<time>", "shadow": "<fixture>/private/p/snapshots/x/3", "shadow_taken": "<time>", "old_base": "p.1.dir-1", "base": "p.1.dir-1", "head": "", "written": 7, "kept": ["every change as of the snapshot of T"], "lost": ["changes made after the snapshot of T", "the trash"]}, "shadow": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/x/3", "taken": "<time>", "state":"<digest>", "entries": 7, "copied_bytes": 12345678901, "reflinked_bytes": 4096, "paused_us": 1500, "mapped_flushed": true, "sockets": ["s/a", "s<b>"]}, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@f-restored.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/g-gone/agent.sock", "base": "", "bind": {"source": "<fixture>/run/g-gone", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "error": "its upper <fixture>/root/folders/g-gone/upper is gone (stat <fixture>/root/folders/g-gone/upper: no such file or directory)"}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "g-gone", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/g-gone/p", "owner_uid": <uid>, "parent": "<fixture>/run/g-gone", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@g-gone.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/h-pending/agent.sock", "base": "", "bind": {"source": "<fixture>/run/h-pending", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "h-pending", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/h-pending/p", "owner_uid": <uid>, "parent": "<fixture>/run/h-pending", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/x/3", "taken": "<time>", "state":"<digest>", "entries": 7, "copied_bytes": 12345678901, "reflinked_bytes": 4096, "paused_us": 1500, "mapped_flushed": true, "sockets": ["s/a", "s<b>"]}, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@h-pending.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/i-file/agent.sock", "base": "", "bind": {"source": "<fixture>/run/i-file", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["new\\nl\xefne"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "i-file", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/i-file/p", "owner_uid": <uid>, "parent": "<fixture>/run/i-file", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@i-file.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/j-gone/agent.sock", "base": "", "bind": {"source": "<fixture>/run/j-gone", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["build (deleted)", "deleted (deleted)"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "j-gone", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/j-gone/p", "owner_uid": <uid>, "parent": "<fixture>/run/j-gone", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@j-gone.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/k-copied/agent.sock", "base": "", "bind": {"source": "<fixture>/run/k-copied", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "k-copied", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/k-copied/p", "owner_uid": <uid>, "parent": "<fixture>/run/k-copied", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@k-copied.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/l-below/agent.sock", "base": "", "bind": {"source": "<fixture>/run/l-below", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["d/new"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "l-below", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/l-below/p", "owner_uid": <uid>, "parent": "<fixture>/run/l-below", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@l-below.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/m-mode/agent.sock", "base": "", "bind": {"source": "<fixture>/run/m-mode", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["d/"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "m-mode", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/m-mode/p", "owner_uid": <uid>, "parent": "<fixture>/run/m-mode", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@m-mode.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/n-attr/agent.sock", "base": "", "bind": {"source": "<fixture>/run/n-attr", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["d/"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "n-attr", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/n-attr/p", "owner_uid": <uid>, "parent": "<fixture>/run/n-attr", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@n-attr.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/o-opaque/agent.sock", "base": "", "bind": {"source": "<fixture>/run/o-opaque", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["opaque/"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "o-opaque", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/o-opaque/p", "owner_uid": <uid>, "parent": "<fixture>/run/o-opaque", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@o-opaque.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/p-build/agent.sock", "base": "", "bind": {"source": "<fixture>/run/p-build", "target": "/source"}, "build_dirs": ["build", "new/build"], "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": true}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "p-build", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/p-build/p", "owner_uid": <uid>, "parent": "<fixture>/run/p-build", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@p-build.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/q-keep/agent.sock", "base": "", "bind": {"source": "<fixture>/run/q-keep", "target": "/source"}, "build_dirs": ["build", "new/build"], "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["new/build/x.keep", "new/src"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "q-keep", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/q-keep/p", "owner_uid": <uid>, "parent": "<fixture>/run/q-keep", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@q-keep.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/r-many/agent.sock", "base": "", "bind": {"source": "<fixture>/run/r-many", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["n0", "n1", "n2", "n3", "n4", "and more"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "r-many", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/r-many/p", "owner_uid": <uid>, "parent": "<fixture>/run/r-many", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@r-many.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/s-shut/agent.sock", "base": "", "bind": {"source": "<fixture>/run/s-shut", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "paths": ["shut/"]}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "s-shut", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/s-shut/p", "owner_uid": <uid>, "parent": "<fixture>/run/s-shut", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@s-shut.service", "waiting": null, "waiting_rechain": null}'
+'{"agent_socket": "<fixture>/run/t-unread/agent.sock", "base": "", "bind": {"source": "<fixture>/run/t-unread", "target": "/source"}, "build_dirs": null, "caps": {"max_upper_bytes": 67108864, "trash_max_bytes": 1048576}, "changes": {"clean": false, "error": "folder t-unread: read its upper: open <fixture>/root/folders/t-unread/upper: permission denied"}, "cleaned": null, "conflicts": null, "created": "<time>", "generation": "p.1.dir-1", "git_store": {"source": "", "target": "/git-store"}, "head": "", "id": "t-unread", "lease": null, "limits": {"git_refs": "HEAD", "lockfile": true}, "lost": null, "materialized": null, "mount": "<fixture>/run/t-unread/p", "owner_uid": <uid>, "parent": "<fixture>/run/t-unread", "path_in_container": "/source/p", "project": "p", "rechains": 0, "repo": "", "repo_bind": {"source": "", "target": "."}, "repo_mount": "", "restored": null, "shadow": null, "snapshot": null, "snapshot_error": null, "space": {"booked": 67108864, "charged":<n>}, "state": "inactive", "unit": "<service>-folder@t-unread.service", "waiting": null, "waiting_rechain": null}'
+
+[ls-json-raw]
+sha=576b2c85c75e1adc7b981704afde0a80789f6e5b3d5b48f29d4b4142941ab9eb
+
+[status-d-stale]
+exit=0
+stdout='{"agent_socket":"<fixture>/run/d-stale/agent.sock","base":"","bind":{"source":"<fixture>/run/d-stale","target":"/source"},"build_dirs":null,"caps":{"max_upper_bytes":67108864,"trash_max_bytes":1048576},"changes":{"clean":true},"cleaned":null,"conflicts":null,"created":"<time>","generation":"p.1.dir-1","git_store":{"source":"","target":"/git-store"},"head":"","id":"d-stale","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"<fixture>/run/d-stale/p","owner_uid":<uid>,"parent":"<fixture>/run/d-stale","path_in_container":"/source/p","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"snapshot":{"dir":"<fixture>/private/p/snapshots/x/3","taken":"<time>","state":"<digest>","entries":7,"copied_bytes":12345678901,"reflinked_bytes":4096,"paused_us":1500,"mapped_flushed":false},"snapshot_error":{"at":"<time>","reason":"folder x: no snapshot: \\"why\\"\\twith a tab"},"space":{"booked":67108864,"charged":<n>},"state":"inactive","trash":null,"unit":"<service>-folder@d-stale.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+
+[status-g-gone]
+exit=0
+stdout='{"agent_socket":"<fixture>/run/g-gone/agent.sock","base":"","bind":{"source":"<fixture>/run/g-gone","target":"/source"},"build_dirs":null,"caps":{"max_upper_bytes":67108864,"trash_max_bytes":1048576},"changes":{"clean":false,"error":"its upper <fixture>/root/folders/g-gone/upper is gone (stat <fixture>/root/folders/g-gone/upper: no such file or directory)"},"cleaned":null,"conflicts":null,"created":"<time>","generation":"p.1.dir-1","git_store":{"source":"","target":"/git-store"},"head":"","id":"g-gone","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"<fixture>/run/g-gone/p","owner_uid":<uid>,"parent":"<fixture>/run/g-gone","path_in_container":"/source/p","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"snapshot":null,"snapshot_error":null,"space":{"booked":67108864,"charged":<n>},"state":"inactive","trash":null,"unit":"<service>-folder@g-gone.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+
+[status-j-gone]
+exit=0
+stdout='{"agent_socket":"<fixture>/run/j-gone/agent.sock","base":"","bind":{"source":"<fixture>/run/j-gone","target":"/source"},"build_dirs":null,"caps":{"max_upper_bytes":67108864,"trash_max_bytes":1048576},"changes":{"clean":false,"paths":["build (deleted)","deleted (deleted)"]},"cleaned":null,"conflicts":null,"created":"<time>","generation":"p.1.dir-1","git_store":{"source":"","target":"/git-store"},"head":"","id":"j-gone","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"<fixture>/run/j-gone/p","owner_uid":<uid>,"parent":"<fixture>/run/j-gone","path_in_container":"/source/p","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"snapshot":null,"snapshot_error":null,"space":{"booked":67108864,"charged":<n>},"state":"inactive","trash":null,"unit":"<service>-folder@j-gone.service","waiting":null,"waiting_rechain":null}\n'
+stderr=''
+audit=''
+
+[rewrite-b-snap]
+exit=0
+stdout='unleased b-snap\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=b-snap holder_pid=4194303 by_pid=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"b-snap","holder_pid":4194303,"by_pid":0}\n'
+{
+ "id": "b-snap",
+ "project": "p",
+ "owner_uid": <uid>,
+ "owner_gid": <uid>,
+ "kind": "overlay",
+ "generation": "p.1.dir-1",
+ "lowers": [
+  "<fixture>/lower"
+ ],
+ "view": "folder-b-snap-1",
+ "views": 1,
+ "mount": "<fixture>/run/b-snap/p",
+ "parent": "<fixture>/run/b-snap",
+ "path_in_container": "/source/p",
+ "store": "<fixture>/root/folders/b-snap",
+ "max_upper_bytes": 67108864,
+ "trash_max_bytes": 1048576,
+ "created": "<time>",
+ "snapshot": {
+  "dir": "<fixture>/private/p/snapshots/x/3",
+  "taken": "<time>",
+  "state":"<digest>",
+  "entries": 7,
+  "copied_bytes": 12345678901,
+  "reflinked_bytes": 4096,
+  "paused_us": 1500,
+  "mapped_flushed": true,
+  "sockets": [
+   "s/a",
+   "s\u003cb\u003e"
+  ]
+ },
+ "git": null
+}
+
+
+[rewrite-d-stale]
+exit=0
+stdout='unleased d-stale\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=d-stale holder_pid=4194303 by_pid=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"d-stale","holder_pid":4194303,"by_pid":0}\n'
+{
+ "id": "d-stale",
+ "project": "p",
+ "owner_uid": <uid>,
+ "owner_gid": <uid>,
+ "kind": "overlay",
+ "generation": "p.1.dir-1",
+ "lowers": [
+  "<fixture>/lower"
+ ],
+ "view": "folder-d-stale-1",
+ "views": 1,
+ "mount": "<fixture>/run/d-stale/p",
+ "parent": "<fixture>/run/d-stale",
+ "path_in_container": "/source/p",
+ "store": "<fixture>/root/folders/d-stale",
+ "max_upper_bytes": 67108864,
+ "trash_max_bytes": 1048576,
+ "created": "<time>",
+ "snapshot": {
+  "dir": "<fixture>/private/p/snapshots/x/3",
+  "taken": "<time>",
+  "state":"<digest>",
+  "entries": 7,
+  "copied_bytes": 12345678901,
+  "reflinked_bytes": 4096,
+  "paused_us": 1500,
+  "mapped_flushed": false
+ },
+ "snapshot_error": {
+  "at": "<time>",
+  "reason": "folder x: no snapshot: \"why\"\twith a tab"
+ },
+ "git": null
+}
+
+
+[rewrite-f-restored]
+exit=0
+stdout='unleased f-restored\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=f-restored holder_pid=4194303 by_pid=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"f-restored","holder_pid":4194303,"by_pid":0}\n'
+{
+ "id": "f-restored",
+ "project": "p",
+ "owner_uid": <uid>,
+ "owner_gid": <uid>,
+ "kind": "overlay",
+ "generation": "p.1.dir-1",
+ "lowers": [
+  "<fixture>/lower"
+ ],
+ "view": "folder-f-restored-1",
+ "views": 1,
+ "mount": "<fixture>/run/f-restored/p",
+ "parent": "<fixture>/run/f-restored",
+ "path_in_container": "/source/p",
+ "store": "<fixture>/root/folders/f-restored",
+ "max_upper_bytes": 67108864,
+ "trash_max_bytes": 1048576,
+ "created": "<time>",
+ "restored": {
+  "at": "<time>",
+  "shadow": "<fixture>/private/p/snapshots/x/3",
+  "shadow_taken": "<time>",
+  "old_base": "p.1.dir-1",
+  "base": "p.1.dir-1",
+  "head": "",
+  "written": 7,
+  "kept": [
+   "every change as of the snapshot of T"
+  ],
+  "lost": [
+   "changes made after the snapshot of T",
+   "the trash"
+  ]
+ },
+ "snapshot": {
+  "dir": "<fixture>/private/p/snapshots/x/3",
+  "taken": "<time>",
+  "state":"<digest>",
+  "entries": 7,
+  "copied_bytes": 12345678901,
+  "reflinked_bytes": 4096,
+  "paused_us": 1500,
+  "mapped_flushed": true,
+  "sockets": [
+   "s/a",
+   "s\u003cb\u003e"
+  ]
+ },
+ "git": null
+}
+
+
+[rewrite-h-pending]
+exit=0
+stdout='unleased h-pending\n'
+stderr='time=<time> level=INFO msg="folder unleased" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=h-pending holder_pid=4194303 by_pid=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder unleased","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"h-pending","holder_pid":4194303,"by_pid":0}\n'
+{
+ "id": "h-pending",
+ "project": "p",
+ "owner_uid": <uid>,
+ "owner_gid": <uid>,
+ "kind": "overlay",
+ "generation": "p.1.dir-1",
+ "lowers": [
+  "<fixture>/lower"
+ ],
+ "view": "folder-h-pending-1",
+ "views": 1,
+ "mount": "<fixture>/run/h-pending/p",
+ "parent": "<fixture>/run/h-pending",
+ "path_in_container": "/source/p",
+ "store": "<fixture>/root/folders/h-pending",
+ "max_upper_bytes": 67108864,
+ "trash_max_bytes": 1048576,
+ "created": "<time>",
+ "pending": {
+  "op": "snapshot",
+  "dir": "<fixture>/private/p/snapshots/x/4"
+ },
+ "snapshot": {
+  "dir": "<fixture>/private/p/snapshots/x/3",
+  "taken": "<time>",
+  "state":"<digest>",
+  "entries": 7,
+  "copied_bytes": 12345678901,
+  "reflinked_bytes": 4096,
+  "paused_us": 1500,
+  "mapped_flushed": true,
+  "sockets": [
+   "s/a",
+   "s\u003cb\u003e"
+  ]
+ },
+ "git": null
+}
+
+
+[bad-snapshot-0]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad0: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot of type engine.overlaySnapshot" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad0: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot of type engine.overlaySnapshot" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad0: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot of type engine.overlaySnapshot","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[bad-snapshot-1]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad1: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.snapshot.entries of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad1: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.snapshot.entries of type uint64" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad1: parse its record: json: cannot unmarshal number -1 into Go struct field folderRecord.snapshot.entries of type uint64","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[bad-snapshot-2]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad2: parse its record: json: cannot unmarshal string into Go struct field folderRecord.snapshot.mapped_flushed of type bool" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad2: parse its record: json: cannot unmarshal string into Go struct field folderRecord.snapshot.mapped_flushed of type bool" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad2: parse its record: json: cannot unmarshal string into Go struct field folderRecord.snapshot.mapped_flushed of type bool","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[bad-snapshot-3]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad3: parse its record: json: cannot unmarshal number into folderRecord.snapshot.sockets.0 of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad3: parse its record: json: cannot unmarshal number into folderRecord.snapshot.sockets.0 of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad3: parse its record: json: cannot unmarshal number into folderRecord.snapshot.sockets.0 of type string","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[bad-snapshot_error-4]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad4: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot_error.at of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad4: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot_error.at of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad4: parse its record: json: cannot unmarshal number into Go struct field folderRecord.snapshot_error.at of type string","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[bad-pending-5]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder bad5: parse its record: json: cannot unmarshal number into Go struct field folderRecord.pending.dir of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder bad5: parse its record: json: cannot unmarshal number into Go struct field folderRecord.pending.dir of type string" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder bad5: parse its record: json: cannot unmarshal number into Go struct field folderRecord.pending.dir of type string","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+
+[mount-argv]
+exit=0
+stdout='-o\nlowerdir=<fixture>/lower,upperdir=<fixture>/root/folders/o/upper,workdir=<fixture>/root/folders/o/work,allow_other,squash_to_uid=<uid>,squash_to_gid=<uid>,lockfile=<fixture>/root/folders/o/lock,trash=<fixture>/root/folders/o/trash,trash_max=1048576,max_upper_bytes=67108864,git_dir=<fixture>/root/folders/o/no-git,git_refs=HEAD,trash_exclude=build:out,control=<fixture>/root/folders/o/control.sock\n<fixture>/run/o/p\n'
+stderr=''
+audit=''
+
+[mount-pending-snapshot]
+exit=0
+stdout='-o\nlowerdir=<fixture>/lower,upperdir=<fixture>/root/folders/p/upper,workdir=<fixture>/root/folders/p/work,allow_other,squash_to_uid=<uid>,squash_to_gid=<uid>,lockfile=<fixture>/root/folders/p/lock,trash=<fixture>/root/folders/p/trash,trash_max=1048576,max_upper_bytes=67108864,git_dir=<fixture>/root/folders/p/no-git,git_refs=HEAD,control=<fixture>/root/folders/p/control.sock\n<fixture>/run/p/p\n'
+stderr=''
+audit=''
+
+[mount-pending-restore]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder-mount: folder q has an unfinished restore; not mounting" component=workspaced exit=1\n'
+audit=''
+
+[mount-without-a-store]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="open <fixture>/root/folders/r/work: no such file or directory" component=workspaced exit=1\n'
+audit=''
+upper=False
+
+[job-snapshot]
+exit=0
+stdout='{"ok": true, "entries": 13, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "total_us":<n>, "mapped_flushed": true, "sockets": []}\n'
+stderr=''
+audit=''
+snapshots=['1', '2']
+
+[job-snapshot-tree]
+. 40700
+d 40755 user.fuseoverlayfs.origin
+d/x 100664 8 7f8b1dfc466b
+deleted 20000 rdev=0
+fifo 10664
+link 100664 100000 f9e92b5dbe72 user.k
+new 100664 100000 f9e92b5dbe72 user.k
+opaque 40775 user.overlay.opaque
+opaque/.wh..wh..opq 100700 0 e3b0c44298fc
+shut 40700 user.overlay.opaque
+shut/.wh..wh..opq 100700 0 e3b0c44298fc
+shut/in 100664 3 ab5080369a96
+sparse 100664 3145728 bbd05cf6097a
+sym 120777 -> nowhere
+
+[job-no-room]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder o: no snapshot: the upper holds <n> bytes and <fixture>/private/p/snapshots/o has <n> free (min_free_bytes 1152921504606846976)" component=workspaced exit=1\n'
+audit=''
+snapshots=['2']
+
+[job-inside-the-mount]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder o: its daemon could not snapshot the upper: <fixture>/run/o/p/d/s is inside the mount: Invalid argument (os error 22)" component=workspaced exit=1\n'
+audit=''
+
+[job-no-daemon]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder o: its daemon gave no answer to the snapshot request on <fixture>/root/folders/o/control.sock (exit status 1): fuse-overlayfs: <fixture>/root/folders/o/control.sock: Connection refused (os error 111)" component=workspaced exit=1\n'
+audit=''
+snapshots=['2']
+
+[job-restore-from-nothing]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder o: restore its upper from <fixture>/private/p/snapshots/o/none: exit status 1: fuse-overlayfs: restore <fixture>/private/p/snapshots/o/none: open <fixture>/private/p/snapshots/o/none: No such file or directory (os error 2); not mounting <fixture>/root/folders/o/scratch/mnt" component=workspaced exit=1\n'
+audit=''
+store=['scratch', 'trash', 'upper.restore', 'work']
+
+[job-restore-unnamed]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="folder o: its upper is gone and the restore names no snapshot" component=workspaced exit=1\n'
+audit=''
+
+[job-restore]
+exit=0
+stdout=''
+stderr=''
+audit=''
+store=['trash', 'upper', 'work']
+
+[job-restore-again]
+exit=0
+stdout=''
+stderr=''
+audit=''
+store=['trash', 'upper', 'work']
+
+[job-remove]
+exit=0
+stdout=''
+stderr=''
+audit=''
+store=False
+
+[pass-first]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/1"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p dir=<fixture>/private/p/snapshots/o/1 entries=1 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","dir":"<fixture>/private/p/snapshots/o/1","entries":1,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['1']
+f='one\n'
+
+[pass-unchanged]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/1"}]}\n'
+stderr=''
+audit=''
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['1']
+
+[pass-changed]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/2"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p dir=<fixture>/private/p/snapshots/o/2 entries=1 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","dir":"<fixture>/private/p/snapshots/o/2","entries":1,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/2", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['2']
+f='two\n'
+
+[pass-after-a-killed-job]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/2"}]}\n'
+stderr=''
+audit=''
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/2", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['2']
+
+[pass-odd-snapshot-name]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/odd","snapshot_error":"folder o: its record names the snapshot <fixture>/private/p/snapshots/o/odd, which is not one of the engine\'s: strconv.Atoi: parsing \\"odd\\": invalid syntax"}]}\n'
+stderr='time=<time> level=ERROR msg="folder snapshot failed; the previous one stays" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p error="folder o: its record names the snapshot <fixture>/private/p/snapshots/o/odd, which is not one of the engine\'s: strconv.Atoi: parsing \\"odd\\": invalid syntax"\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder snapshot failed; the previous one stays","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","error":"folder o: its record names the snapshot <fixture>/private/p/snapshots/o/odd, which is not one of the engine\'s: strconv.Atoi: parsing \\"odd\\": invalid syntax"}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/odd", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": {"at": "<time>", "reason": "folder o: its record names the snapshot <fixture>/private/p/snapshots/o/odd, which is not one of the engine's: strconv.Atoi: parsing \"odd\": invalid syntax"}}
+snapshots=['2']
+
+[pass-without-a-daemon]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/2","snapshot_error":"folder o: the snapshot job (unit <service>-folder-job@o.<attempt>.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder o: its daemon gave no answer to the snapshot request on <fixture>/root/folders/o/control.sock (exit status 1): fuse-overlayfs: <fixture>/root/folders/o/control.sock: Connection refused (os error 111)\\" component=workspaced exit=1"}]}\n'
+stderr='time=<time> level=ERROR msg="folder snapshot failed; the previous one stays" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p error="folder o: the snapshot job (unit <service>-folder-job@o.<attempt>.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder o: its daemon gave no answer to the snapshot request on <fixture>/root/folders/o/control.sock (exit status 1): fuse-overlayfs: <fixture>/root/folders/o/control.sock: Connection refused (os error 111)\\" component=workspaced exit=1"\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder snapshot failed; the previous one stays","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","error":"folder o: the snapshot job (unit <service>-folder-job@o.<attempt>.service) failed: exit status 1: time=<time> level=ERROR msg=\\"folder o: its daemon gave no answer to the snapshot request on <fixture>/root/folders/o/control.sock (exit status 1): fuse-overlayfs: <fixture>/root/folders/o/control.sock: Connection refused (os error 111)\\" component=workspaced exit=1"}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/2", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": {"at": "<time>", "reason": "folder o: the snapshot job (unit <service>-folder-job@o.<attempt>.service) failed: exit status 1: time=<time> level=ERROR msg=\"folder o: its daemon gave no answer to the snapshot request on <fixture>/root/folders/o/control.sock (exit status 1): fuse-overlayfs: <fixture>/root/folders/o/control.sock: Connection refused (os error 111)\" component=workspaced exit=1"}}
+snapshots=['2']
+f='two\n'
+
+[pass-recovers]
+exit=0
+stdout='{"folders":[{"id":"o","idle_hours":<hours>,"kind":"overlay","snapshot":"<fixture>/private/p/snapshots/o/3"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p dir=<fixture>/private/p/snapshots/o/3 entries=1 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","dir":"<fixture>/private/p/snapshots/o/3","entries":1,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/3", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['3']
+f='three\n'
+
+[pass-lost-without-a-snapshot]
+exit=0
+stdout='{"folders":[{"action":"lost","id":"none","reason":"no snapshot of its upper was taken before the loss","store":"its upper <fixture>/root/folders/none/upper is gone (stat <fixture>/root/folders/none/upper: no such file or directory)"}]}\n'
+stderr='time=<time> level=ERROR msg="folder lost with the store: no usable snapshot, not recreated" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=none project=p owner_uid=<uid> store="its upper <fixture>/root/folders/none/upper is gone (stat <fixture>/root/folders/none/upper: no such file or directory)" reason="no snapshot of its upper was taken before the loss"\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder lost with the store: no usable snapshot, not recreated","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"none","project":"p","owner_uid":<uid>,"store":"its upper <fixture>/root/folders/none/upper is gone (stat <fixture>/root/folders/none/upper: no such file or directory)","reason":"no snapshot of its upper was taken before the loss"}\n'
+record={"pending": null, "lost": {"at": "<time>", "reason": "no snapshot of its upper was taken before the loss", "store": "its upper <fixture>/root/folders/none/upper is gone (stat <fixture>/root/folders/none/upper: no such file or directory)"}, "restored": null, "snapshot": null, "snapshot_error": null}
+snapshots=None
+journal=False
+
+[pass-lost-stays-lost]
+exit=0
+stdout='{"folders":[{"id":"none","lost":"no snapshot of its upper was taken before the loss"}]}\n'
+stderr=''
+audit=''
+record={"pending": null, "lost": {"at": "<time>", "reason": "no snapshot of its upper was taken before the loss", "store": "its upper <fixture>/root/folders/none/upper is gone (stat <fixture>/root/folders/none/upper: no such file or directory)"}, "restored": null, "snapshot": null, "snapshot_error": null}
+snapshots=None
+
+[pass-killed-restore-then-lost]
+exit=0
+stdout='{"folders":[{"action":"restored","id":"half","lost":{"at":"<time>","reason":"the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory","store":"its upper went"},"restored":null}]}\n'
+stderr='time=<time> level=INFO msg="folder restore recovered: run again" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=half store="its upper went"\ntime=<time> level=ERROR msg="folder lost with the store: no usable snapshot, not recreated" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=half project=p owner_uid=<uid> store="its upper went" reason="the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory"\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder restore recovered: run again","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"half","store":"its upper went"}\n{"time":"<time>","level":"ERROR","msg":"folder lost with the store: no usable snapshot, not recreated","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"half","project":"p","owner_uid":<uid>,"store":"its upper went","reason":"the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory"}\n'
+record={"pending": null, "lost": {"at": "<time>", "reason": "the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory", "store": "its upper went"}, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/gone", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=None
+
+[pass-killed-restore-stays-lost]
+exit=0
+stdout='{"folders":[{"id":"half","lost":"the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory"}]}\n'
+stderr=''
+audit=''
+record={"pending": null, "lost": {"at": "<time>", "reason": "the snapshot of its upper cannot be read: stat <fixture>/private/p/snapshots/o/gone: no such file or directory", "store": "its upper went"}, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/gone", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=None
+
+[pass-loss-without-the-snapshotter]
+exit=1
+stdout='{"folders":[{"error":"plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory","id":"dial"}]}\n'
+stderr='time=<time> level=ERROR msg="folder dial: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder dial: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder dial: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/3", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=None
+journal=True
+
+[reaper-keeps-work]
+exit=0
+stdout='{"folders":[{"id":"work","idle_hours":<hours>,"kind":"overlay","reap":"kept: its upper holds changes: deleted (deleted)","snapshot":"<fixture>/private/p/snapshots/work/1"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=work project=p dir=<fixture>/private/p/snapshots/work/1 entries=1 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\ntime=<time> level=INFO msg="folder reaper: idle folder kept" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=work project=p owner_uid=<uid> idle_hours=<hours> idle_reap_hours=1e-07 reason="its upper holds changes: deleted (deleted)"\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"work","project":"p","dir":"<fixture>/private/p/snapshots/work/1","entries":1,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n{"time":"<time>","level":"INFO","msg":"folder reaper: idle folder kept","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"work","project":"p","owner_uid":<uid>,"idle_hours":<hours>,"idle_reap_hours":1e-7,"reason":"its upper holds changes: deleted (deleted)"}\n'
+record={"pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/work/1", "taken": "<time>", "state":"<digest>", "entries": 1, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=['1']
+mounted=True
+
+[reaper-removes-the-rest]
+exit=1
+stdout='{"folders":[{"error":"plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory","id":"idle"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=idle project=p dir=<fixture>/private/p/snapshots/idle/1 entries=2 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\ntime=<time> level=ERROR msg="folder idle: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder idle: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"idle","project":"p","dir":"<fixture>/private/p/snapshots/idle/1","entries":2,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n{"time":"<time>","level":"ERROR","msg":"folder idle: plugin socket <fixture>/sock/plugin.sock is missing or not a socket (is `serve` running?): stat <fixture>/sock/plugin.sock: no such file or directory","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+record={"pending": {"op": "remove"}, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/idle/1", "taken": "<time>", "state":"<digest>", "entries": 2, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+snapshots=None
+store=False journal=True
+
+[service-version-not-back]
+exit=1
+stdout='{"folders":[{"error":"folder o: the version p.1.dir-9 it stands on (retried next pass; the base\'s re-seed brings it back): inspect parent \\"p.1.dir-9\\": snapshot: not found","id":"o"}]}\n'
+stderr='time=<time> level=ERROR msg="folder o: folder o: the version p.1.dir-9 it stands on (retried next pass; the base\'s re-seed brings it back): inspect parent \\"p.1.dir-9\\": snapshot: not found" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\ntime=<time> level=ERROR msg="folder o: folder o: the version p.1.dir-9 it stands on (retried next pass; the base\'s re-seed brings it back): inspect parent \\"p.1.dir-9\\": snapshot: not found" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> exit=1\n'
+audit='{"time":"<time>","level":"ERROR","msg":"folder o: folder o: the version p.1.dir-9 it stands on (retried next pass; the base\'s re-seed brings it back): inspect parent \\"p.1.dir-9\\": snapshot: not found","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"exit":1}\n'
+record={"view": "folder-o-1", "views": 1, "lowers": ["<fixture>/lower"], "pending": null, "lost": null, "restored": null, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 14, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+views=['p.1.dir-1']
+snapshots=['1']
+journals=['o.restore']
+store=False mounted=False
+f=None
+
+[service-restored]
+exit=0
+stdout='{"folders":[{"action":"restored","id":"o","restored":{"at":"<time>","shadow":"<fixture>/private/p/snapshots/o/1","shadow_taken":"<time>","old_base":"p.1.dir-1","base":"p.1.dir-1","head":"","written":14,"kept":["every change as of the snapshot of <time>"],"lost":["changes made after the snapshot of <time>","the trash"]}}]}\n'
+stderr='time=<time> level=WARN msg="folder restored after a store loss" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p owner_uid=<uid> store="its upper <fixture>/root/folders/o/upper is gone (stat <fixture>/root/folders/o/upper: no such file or directory)" snapshot=<fixture>/private/p/snapshots/o/1 snapshot_as_of=<time> generation=p.1.dir-1 entries=14 lost="changes made after the snapshot of <time>; the trash"\n'
+audit='{"time":"<time>","level":"WARN","msg":"folder restored after a store loss","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","owner_uid":<uid>,"store":"its upper <fixture>/root/folders/o/upper is gone (stat <fixture>/root/folders/o/upper: no such file or directory)","snapshot":"<fixture>/private/p/snapshots/o/1","snapshot_as_of":"<time>","generation":"p.1.dir-1","entries":14,"lost":"changes made after the snapshot of <time>; the trash"}\n'
+record={"view": "folder-o-2", "views": 2, "lowers": ["<fixture>/root/snapshots/1/fs"], "pending": null, "lost": null, "restored": {"at": "<time>", "shadow": "<fixture>/private/p/snapshots/o/1", "shadow_taken": "<time>", "old_base": "p.1.dir-1", "base": "p.1.dir-1", "head": "", "written": 14, "kept": ["every change as of the snapshot of <time>"], "lost": ["changes made after the snapshot of <time>", "the trash"]}, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 14, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+views=['folder-o-2', 'p.1.dir-1']
+snapshots=['1']
+journals=[]
+store=True mounted=True
+f='kept\n'
+
+[service-restored-text]
+exit=0
+stdout='o\tp\t<fixture>/run/o/p\tbase=\thead=\tconflicts=0\tactive\n\trestored\t<time> onto p.1.dir-1: every change as of the snapshot of <time>\n\tlost\tchanges made after the snapshot of <time>\n\tlost\tthe trash\n\tsnapshot\t<time>\n'
+stderr=''
+audit=''
+record={"view": "folder-o-2", "views": 2, "lowers": ["<fixture>/root/snapshots/1/fs"], "pending": null, "lost": null, "restored": {"at": "<time>", "shadow": "<fixture>/private/p/snapshots/o/1", "shadow_taken": "<time>", "old_base": "p.1.dir-1", "base": "p.1.dir-1", "head": "", "written": 14, "kept": ["every change as of the snapshot of <time>"], "lost": ["changes made after the snapshot of <time>", "the trash"]}, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 14, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+views=['folder-o-2', 'p.1.dir-1']
+snapshots=['1']
+journals=[]
+store=True mounted=True
+f='kept\n'
+
+[service-layers-restored]
+exit=0
+stdout='{"folders":[{"action":"restored","id":"o","restored":{"at":"<time>","shadow":"","shadow_taken":"","old_base":"p.1.dir-1","base":"p.1.dir-1","head":"","written":0,"kept":["the whole upper: the loss took only the base\'s layers"],"lost":[]}}]}\n'
+stderr='time=<time> level=WARN msg="folder restored after a store loss" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p owner_uid=<uid> store="its lower <fixture>/no-such-layer is gone (stat <fixture>/no-such-layer: no such file or directory)" snapshot="" snapshot_as_of="" generation=p.1.dir-1 entries=0 lost=""\n'
+audit='{"time":"<time>","level":"WARN","msg":"folder restored after a store loss","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","owner_uid":<uid>,"store":"its lower <fixture>/no-such-layer is gone (stat <fixture>/no-such-layer: no such file or directory)","snapshot":"","snapshot_as_of":"","generation":"p.1.dir-1","entries":0,"lost":""}\n'
+record={"view": "folder-o-3", "views": 3, "lowers": ["<fixture>/root/snapshots/1/fs"], "pending": null, "lost": null, "restored": {"at": "<time>", "shadow": "", "shadow_taken": "", "old_base": "p.1.dir-1", "base": "p.1.dir-1", "head": "", "written": 0, "kept": ["the whole upper: the loss took only the base's layers"], "lost": []}, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 14, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+views=['folder-o-3', 'p.1.dir-1']
+snapshots=['1']
+journals=[]
+store=True mounted=True
+f='newer than the snapshot\n'
+
+[service-restore-finished-from-its-journal]
+exit=0
+stdout=''
+stderr='time=<time> level=INFO msg="folder restore recovered: finished from its journal" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder restore recovered: finished from its journal","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o"}\n'
+record={"view": "folder-o-3", "views": 3, "lowers": ["<fixture>/root/snapshots/1/fs"], "pending": null, "lost": null, "restored": {"at": "<time>", "shadow": "", "shadow_taken": "", "old_base": "p.1.dir-1", "base": "p.1.dir-1", "head": "", "written": 0, "kept": ["the whole upper: the loss took only the base's layers"], "lost": []}, "snapshot": {"dir": "<fixture>/private/p/snapshots/o/1", "taken": "<time>", "state":"<digest>", "entries": 14, "copied_bytes":<n>, "reflinked_bytes":<n>, "paused_us":<n>, "mapped_flushed": true}, "snapshot_error": null}
+views=['folder-o-3', 'p.1.dir-1']
+snapshots=['1']
+journals=[]
+store=True mounted=True
+f='newer than the snapshot\n'
+
+[service-released]
+exit=0
+stdout='released o\n'
+stderr='time=<time> level=INFO msg="folder released" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=o project=p owner_uid=<uid> shadow=""\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder released","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"o","project":"p","owner_uid":<uid>,"shadow":""}\n'
+record={"view": null, "views": null, "lowers": null, "pending": null, "lost": null, "restored": null, "snapshot": null, "snapshot_error": null}
+views=['p.1.dir-1']
+snapshots=None
+journals=[]
+store=False mounted=False
+f=None
+
+[service-reaped]
+exit=0
+stdout='{"folders":[{"id":"idle","idle_hours":<hours>,"kind":"overlay","reap":"removed","snapshot":"<fixture>/private/p/snapshots/idle/1"}]}\n'
+stderr='time=<time> level=INFO msg="folder snapshot taken" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=idle project=p dir=<fixture>/private/p/snapshots/idle/1 entries=2 copied_bytes=<n> reflinked_bytes=<n> paused_us=<n> total_us=<n> sockets=0\ntime=<time> level=INFO msg="folder reaped" component=workspaced op=folder request=<id> invocation=<id> pid=<pid> folder=idle project=p owner_uid=<uid> idle_hours=<hours> idle_reap_hours=1e-07 proof="no work in its upper outside build"\n'
+audit='{"time":"<time>","level":"INFO","msg":"folder snapshot taken","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"idle","project":"p","dir":"<fixture>/private/p/snapshots/idle/1","entries":2,"copied_bytes":<n>,"reflinked_bytes":<n>,"paused_us":<n>,"total_us":<n>,"sockets":0}\n{"time":"<time>","level":"INFO","msg":"folder reaped","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<pid>,"folder":"idle","project":"p","owner_uid":<uid>,"idle_hours":<hours>,"idle_reap_hours":1e-7,"proof":"no work in its upper outside build"}\n'
+record={"view": null, "views": null, "lowers": null, "pending": null, "lost": null, "restored": null, "snapshot": null, "snapshot_error": null}
+views=['p.1.dir-1']
+snapshots=None
+journals=[]
+store=False mounted=False
+f=None

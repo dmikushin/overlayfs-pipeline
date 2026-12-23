@@ -186,6 +186,8 @@ add_library(wscore STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_lifecycle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/reaper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_folder.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/overlay_snapshot.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/walk_dir.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_tick.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/folder_pass.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/core/identity.cpp"
@@ -403,6 +405,16 @@ if(NOT WS_TESTHOOKS)
     set_tests_properties(FolderPass.Golden PROPERTIES
         ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR}")
 endif()
+# The Go program's own answers for overlay folders' snapshots, and the two
+# programs in turns on one folder.
+add_test(NAME OverlaySnapshot.Golden
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_overlay_snapshot.py"
+        --binary "$<TARGET_FILE:wscore_control>"
+        --out "${WS_TEST_TMPDIR}/ovsnap"
+        --golden "${WS_TEST_TMPDIR}/ovsnap.golden"
+        --expected "${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/overlay_snapshot_go.golden")
+set_tests_properties(OverlaySnapshot.Golden PROPERTIES
+    ENVIRONMENT "TMPDIR=${WS_TEST_TMPDIR};WS_FUSE_BIN=${WS_FUSE_BIN}")
 add_test(NAME HandoverOp.Golden
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tests/record_handoverop_go.py"
         --binary "$<TARGET_FILE:wscore_control>"

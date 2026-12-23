@@ -236,7 +236,21 @@ std::string folder_mount_options(const FolderMountRequest &request) {
     if (!request.build_dirs.empty()) {
         opts += ",trash_exclude=" + join_colon(request.build_dirs);
     }
+    if (request.kind == "overlay") {
+        opts += ",control=" + go_join(request.store, "control.sock");
+    }
     return opts;
+}
+
+std::string go_exit_text(int exit_code) {
+    if (exit_code >= 0) {
+        return "exit status " + std::to_string(exit_code);
+    }
+    std::string name = ::strsignal(-exit_code);
+    for (char &c : name) {
+        c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+    }
+    return "signal: " + name;
 }
 
 std::vector<std::string> folder_mount_argv(const std::string &binary, const FolderMountRequest &request) {

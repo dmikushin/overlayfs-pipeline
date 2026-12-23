@@ -29,6 +29,7 @@ Each `<name>.golden` is compared whole, header included. The header names the pa
 | overlay-versions.golden | `<projects>/<name>.overlay/versions.json` | `saveOverlayVersions` | real-writer | `MarshalIndent`, `\n` | none; `sha256` is the case input, pinned whole |
 | folder-record.golden | `<state>/folders/<id>.json` | `saveFolder` | real-writer | `MarshalIndent`, `\n` | none; times and stamps are case inputs |
 | folder-record-minimal.golden | same | `saveFolder` | real-writer | same | none; omitempty fields absent |
+| folder-record-overlay.golden | same | `saveFolder` | real-writer | same | none; `snapshot`, `snapshot_error`, `pending.dir` |
 | folder-create-journal.golden | `<state>/folders/<id>.create` | `saveCreateJournal` | real-writer | `json.Marshal`, `\n` | none |
 | folder-remove-journal.golden | `<state>/folders/<id>.remove` | `removeFolder` (journal write; cancelled context stops `folderJob` before a unit) | real-writer | `json.Marshal`, `\n` | none |
 | folder-rechain-journal.golden | `<state>/folders/<id>.rechain` | `saveJournal` | real-writer | `json.Marshal`, `\n` | none (`started` is a case input) |
@@ -67,7 +68,7 @@ Each `<name>.golden` is compared whole, header included. The header names the pa
 | folder-gitdir.golden | `<store>/upper/.git` | `buildFolderRepo` | real-writer | `gitdir: ` path `\n` | none; the path rewritten to `/corpus` |
 | folder-head.golden | `<private>/<project>/shadows/<id>.git/overlayfs-pipeline-folder-head` | `deliverClientPack` | real-writer | one oid, `\n` | none; the oid is the case's commit |
 
-Folder record fields (optional ones `omitempty` drops; the minimal golden shows the drop): `id`, `project`, `owner_uid`, `owner_gid`, `kind`, `generation`, `lowers`, `view`, `views`, `mount`, `parent`, `path_in_container`, `store`, `max_upper_bytes`, `trash_max_bytes`, `created`, `build_dirs`, `ignored_work`, `pending`, `lost`, `restored`, `lease`, `git` and the nested parts `git` carries (`base`, `gen_commit`, `head`, `materialized`, `conflicts`, `sent_objects`, `repo`, `repo_parent`, `repo_mount`, `empty_hooks`, `canonical`, `rechains`, `cleaned`, `shadow`, `shadow_refused`, `waiting`, `waiting_rechain`).
+Folder record fields (optional ones `omitempty` drops; the minimal golden shows the drop): `id`, `project`, `owner_uid`, `owner_gid`, `kind`, `generation`, `lowers`, `view`, `views`, `mount`, `parent`, `path_in_container`, `store`, `max_upper_bytes`, `trash_max_bytes`, `created`, `build_dirs`, `ignored_work`, `pending`, `lost`, `restored`, `snapshot`, `snapshot_error`, `lease`, `git` and the nested parts `git` carries (`base`, `gen_commit`, `head`, `materialized`, `conflicts`, `sent_objects`, `repo`, `repo_parent`, `repo_mount`, `empty_hooks`, `canonical`, `rechains`, `cleaned`, `shadow`, `shadow_refused`, `waiting`, `waiting_rechain`).
 
 Audit log fields: `time`, `level`, `msg`, `component`, `op`, `request`, `invocation`, `pid`, then the record's attributes. `argv` in the audit log is the redacted group `{command, args, ref}`, not the command line. The full line is `argv-log.golden`. The first audit line is the sink's drop note (`audit_dropped_before`) when the counter was non-zero before the batch.
 

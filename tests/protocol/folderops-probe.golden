@@ -140,7 +140,7 @@ state/locks/folder-leased
 
 [status-leased]
 exit=0
-stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-leased-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
+stdout='{"agent_socket":"agent.sock","base":"","bind":{"source":"","target":"."},"build_dirs":null,"caps":{"max_upper_bytes":0,"trash_max_bytes":0},"changes":{"clean":false,"error":"its upper upper is gone (stat upper: no such file or directory)"},"cleaned":null,"conflicts":null,"created":"","generation":"","git_store":{"source":"","target":"/git-store"},"head":"","id":"leased","lease":null,"limits":{"git_refs":"HEAD","lockfile":true},"lost":null,"materialized":null,"mount":"","owner_uid":<n>,"parent":"","path_in_container":"","project":"p","rechains":0,"repo":"","repo_bind":{"source":"","target":"."},"repo_mount":"","restored":null,"shadow":null,"snapshot":null,"snapshot_error":null,"space":{"booked":0,"charged":0},"state":"inactive","trash":null,"unit":"status-leased-folder@leased.service","waiting":null,"waiting_rechain":null}\n'
 stderr=''
 audit=''
 disk:
@@ -656,7 +656,7 @@ state/locks/
 
 [create-overlay-active]
 exit=0
-stdout='x\tp\t/run/create-overlay-active-folders/x/p\tbase=\thead=\tconflicts=0\tactive\n'
+stdout='x\tp\t/run/create-overlay-active-folders/x/p\tbase=\thead=\tconflicts=0\tactive\n\tsnapshot\tno snapshot yet\n'
 stderr='time=<t> level=INFO msg="folder created" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=x project=p owner_uid=1000 base=p.1.dir-1 generation=p.1.dir-1 lowers=1 kind=overlay\n'
 audit='{"time":"<t>","level":"INFO","msg":"folder created","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"x","project":"p","owner_uid":<n>,"base":"p.1.dir-1","generation":"p.1.dir-1","lowers":1,"kind":"overlay"}\n'
 calls='--user --wait --pipe --quiet --collect --unit=create-overlay-active-folder-job@x.<attempt>.service -p Description=overlayfs-pipeline folder x prepare <self> folder-job -config <fx>/config.json -id x\n--user --wait --pipe --quiet --collect --unit=create-overlay-active-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-overlay-active-folder@x.service\n--user --wait --pipe --quiet --collect --unit=create-overlay-active-folder-ctl@x-<attempt>.service -E XDG_RUNTIME_DIR=/run/user/<uid> -E DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus /usr/bin/systemctl --user is-active create-overlay-active-folder@x.service\n'
@@ -1124,9 +1124,9 @@ state/locks/folder-leased
 
 [tick-no-upper]
 exit=0
-stdout='{"id":"leased","kind":"overlay","restore":"deferred: an overlay folder has no shadow to rebuild it from yet (O4); its store went with its upper upper is gone (stat upper: no such file or directory)"}\n'
-stderr=''
-audit=''
+stdout='{"action":"lost","id":"leased","reason":"no snapshot of its upper was taken before the loss","store":"its upper upper is gone (stat upper: no such file or directory)"}\n'
+stderr='time=<t> level=ERROR msg="folder lost with the store: no usable snapshot, not recreated" component=workspaced op=folder request=<id> invocation=<id> pid=<n> folder=leased project=p owner_uid=1000 store="its upper upper is gone (stat upper: no such file or directory)" reason="no snapshot of its upper was taken before the loss"\n'
+audit='{"time":"<t>","level":"ERROR","msg":"folder lost with the store: no usable snapshot, not recreated","component":"workspaced","op":"folder","request":"<id>","invocation":"<id>","pid":<n>,"folder":"leased","project":"p","owner_uid":<n>,"store":"its upper upper is gone (stat upper: no such file or directory)","reason":"no snapshot of its upper was taken before the loss"}\n'
 disk:
 state/.reserve/
 state/.reserve/audit-dropped
@@ -1135,7 +1135,30 @@ state/.reserve/spare-1
 state/.reserve/spare-2
 state/.reserve/spare-3
 state/folders/
-state/folders/leased.json {"project": "p", "owner_gid":<n>, "kind": "overlay", "generation": "", "lowers": [], "view": "", "views": 0, "mount": "", "parent": "", "path_in_container": "", "store": "", "max_upper_bytes": 0, "trash_max_bytes": 0, "created": "", "git": null, "id": "leased", "owner_uid":<n>}
+state/folders/leased.json {
+ "id": "leased",
+ "project": "p",
+ "owner_uid":<n>,
+ "owner_gid":<n>,
+ "kind": "overlay",
+ "generation": "",
+ "lowers": [],
+ "view": "",
+ "views": 0,
+ "mount": "",
+ "parent": "",
+ "path_in_container": "",
+ "store": "",
+ "max_upper_bytes": 0,
+ "trash_max_bytes": 0,
+ "created": "",
+ "lost": {
+  "at": "<time>",
+  "reason": "no snapshot of its upper was taken before the loss",
+  "store": "its upper upper is gone (stat upper: no such file or directory)"
+ },
+ "git": null
+}
 state/format_version 1
 state/locks/
 state/locks/folder-leased

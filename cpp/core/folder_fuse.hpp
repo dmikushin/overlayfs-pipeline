@@ -48,6 +48,10 @@ namespace ws {
 /// path; the shadow is Dir(Dir(repo))/shadows/<id>.git (folder_shadow.go).
 struct FolderMountRequest {
     std::string id;
+    /// The folder's kind. "overlay" gets control=<store>/control.sock
+    /// (controlOption, overlay_snapshot.go): it turns the writeback cache and
+    /// FUSE passthrough off, so a git folder does not.
+    std::string kind;
     std::string store;
     std::vector<std::string> lowers;
     std::string mountpoint;
@@ -110,6 +114,9 @@ struct SupervisedMount {
     int owner_uid = 0;
     std::string binary;
 };
+
+/// An *exec.ExitError's text: "exit status N", or "signal: NAME" for -N.
+std::string go_exit_text(int exit_code);
 
 struct SpawnResult {
     int exit_code = 0; ///< 0-255, or -signal if the child died by a signal

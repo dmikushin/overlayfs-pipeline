@@ -100,6 +100,11 @@ bool snapserve_silent();
 /// becomes true while waiting, matching serveOn's ctx.Done branch.
 bool snapserve_open_delay(std::string_view config_path, const std::function<bool()> &stop);
 
+/// jobGate (hooks_test_build.go): a folder job of operation OP waits for a
+/// shared flock on PATH while <dir of CONFIG_PATH>/test-hooks/JOB_GATE holds
+/// "PATH OP" and the harness holds the lock. The release does nothing.
+void job_gate(std::string_view config_path, std::string_view op);
+
 } // namespace testhook
 } // namespace ws
 

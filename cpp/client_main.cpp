@@ -483,6 +483,14 @@ struct FolderShadow {
     std::vector<std::string> ignored_work;
 };
 
+// workspaceFolderView.Changes (overlayChanges): an overlay folder's work, read
+// from its upper at this request.
+struct FolderChanges {
+    bool clean = false;
+    std::vector<std::string> paths;
+    std::string error;
+};
+
 struct FolderView {
     std::string id;
     std::string project;
@@ -491,6 +499,7 @@ struct FolderView {
     FolderLease lease;
     bool has_shadow = false;
     FolderShadow shadow;
+    std::optional<FolderChanges> changes; // nil for a git folder
 };
 
 struct FoldersResult {
@@ -759,6 +768,45 @@ FoldersResult workspace_folders() {
                 }
                 *target = std::move(values);
             }
+        }
+        if (const ws::json::Value *changes = item.field("changes"); changes != nullptr && !changes->is_null()) {
+            if (!changes->is_object()) {
+                result.failure = field_error(*changes, ".changes", "engine.overlayChanges");
+                return result;
+            }
+            FolderChanges said;
+            if (const ws::json::Value *clean = changes->field("clean"); clean != nullptr && !clean->is_null()) {
+                if (clean->kind() != ws::json::Value::Kind::Bool) {
+                    result.failure = field_error(*clean, ".changes.clean", "bool");
+                    return result;
+                }
+                said.clean = clean->boolean();
+            }
+            if (const ws::json::Value *paths = changes->field("paths"); paths != nullptr && !paths->is_null()) {
+                if (!paths->is_array()) {
+                    result.failure = field_error(*paths, ".changes.paths", "[]string");
+                    return result;
+                }
+                for (std::size_t element = 0; element < paths->array().size(); ++element) {
+                    const ws::json::Value &path = paths->array()[element];
+                    if (path.kind() != ws::json::Value::Kind::String) {
+                        result.failure = Failure{"json: cannot unmarshal " + json_unmarshal_kind(path) + " into .folders." +
+                                                     std::to_string(index) + ".changes.paths." + std::to_string(element) +
+                                                     " of type string",
+                                                 1};
+                        return result;
+                    }
+                    said.paths.push_back(path.str());
+                }
+            }
+            if (const ws::json::Value *error = changes->field("error"); error != nullptr && !error->is_null()) {
+                if (error->kind() != ws::json::Value::Kind::String) {
+                    result.failure = field_error(*error, ".changes.error", "string");
+                    return result;
+                }
+                said.error = error->str();
+            }
+            view.changes = std::move(said);
         }
         result.folders[view.id] = std::move(view);
     }
@@ -2282,12 +2330,20 @@ int workspace_logs_command(const std::vector<std::string> &args) {
 }
 
 // workspaceFolderRetained (workspace_rm.go): names what releasing the folder
-// would delete, from its last shadow, or "" when that shadow proves it clean.
+// would delete: of an overlay folder what the service found in its upper, of a
+// git folder from its last shadow, or "" when that proves it clean.
 // A folder with no shadow cannot be proven clean, so it counts as retained
 // work.
 std::string workspace_folder_retained(const FolderView *folder) {
     if (folder == nullptr) {
         return {};
+    }
+    if (folder->changes) {
+        const FolderChanges &c = *folder->changes;
+        if (!c.error.empty()) {
+            return "what it holds cannot be read: " + c.error;
+        }
+        return c.clean ? std::string() : "changes in its upper: " + join_strings(c.paths, ", ");
     }
     if (!folder->has_shadow) {
         return "no shadow records its state, so it cannot be proven clean";

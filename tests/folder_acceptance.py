@@ -148,7 +148,8 @@ class Env:
                     "-checkpoint-depth", self.a.checkpoint_depth,
                     "-default-worktree-reservation-bytes", str(getattr(self.a, "worktree_reservation", 256 << 20)))
         self.start_daemon()
-        self.fixture()
+        if self.a.only != "overlaydur":  # which makes a base of its own and touches no git project
+            self.fixture()
 
     def start_daemon(self, env=(), ready=True):
         """The daemon as a system service with the properties of deploy/overlayfs-pipeline.service

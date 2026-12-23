@@ -182,6 +182,9 @@ std::expected<ShadowSnapshot, RestoreRefusal> read_restore_shadow(const FolderRe
 struct RemoveHost {
     std::function<std::expected<void, IoError>(const FolderRecord &)> folder_job;
     std::function<std::expected<void, IoError>(const FolderRecord &)> remove_view;
+    /// An overlay folder's snapshots, removed with it after its store (ruling
+    /// R24). Empty: a git folder, whose shadow repository goes at that point.
+    std::string snapshots_dir;
 };
 
 /// removeFolder (folder_shadow.go). Idempotent. Kill points: folder-remove-journaled,

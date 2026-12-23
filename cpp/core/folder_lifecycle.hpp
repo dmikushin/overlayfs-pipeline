@@ -42,6 +42,8 @@
 namespace ws {
 
 struct ProjectRecord;
+struct LifecycleWorld;
+class FolderCancelContext;
 
 inline constexpr std::string_view kFolderIdPattern = "^[a-z0-9][a-z0-9-]{0,47}$";
 
@@ -68,6 +70,13 @@ std::expected<void, IoError> save_folder(const Layout &layout, const FolderRecor
 /// loadFolder. A git or empty kind with no git object is refused, naming the
 /// file (ruling R6, 93f37aa). An overlay record with git null is accepted.
 std::expected<FolderRecord, IoError> load_folder(const Layout &layout, std::string_view id);
+
+/// The mount request of RECORD's tree, for every caller that mounts it.
+FolderMountRequest folder_mount_request(const FolderRecord &record);
+
+/// folderPrivate (folder_repo.go): <shadow root>/<project>, the service's
+/// private directory of a base.
+std::string folder_private_dir(const LifecycleWorld &world, std::string_view project);
 
 /// folderDirs (folder.go): recreate unit-owned mount directories before either
 /// tree or repository mount.
@@ -124,8 +133,6 @@ struct FolderCreateSpec {
 /// git.waiting) and saves it if the job saved it. A failure refuses release
 /// and reap; the upper stays.
 using ShadowTake = std::function<std::expected<void, IoError>(FolderRecord &)>;
-
-class FolderCancelContext;
 
 struct LifecycleWorld {
     Layout layout;

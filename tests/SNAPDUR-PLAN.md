@@ -20,8 +20,7 @@ So this slice implements O4 instead of replacing something.
 The pin 65b40a235ced opens the mountpoint as the daemon's uid to take a snapshot, which mode 0700 of the tree's root
 denies when the mount is squashed to a client's uid, as every folder of the service is (errno 13). With that pin an
 overlay folder works and is released, but is lost with the store, and every pass records the failure
-(`snapshot_error`). Fixed in the fork by eb5db98d055a, which the results here were measured with; **the pin has to move
-there before this branch means anything** (the coordinator's commit).
+(`snapshot_error`). Fixed in the fork by eb5db98d055a, which main pins and the results here were measured with.
 
     65b40a235ced, root mode 700: {"ok": false, "errno": 13, "error": "open /var/tmp/p/m: Permission denied (os error 13)"}
     eb5db98d055a, root mode 700: {"ok": true, ..., "mapped_flushed": true, "sockets": []}
@@ -34,20 +33,33 @@ the later write-back changes the upper, and the next pass takes another snapshot
 
 | # | Step | Go | C++ | Test |
 |---|---|---|---|---|
-| 1 | The overlay tree is mounted with `control=<store>/control.sock`; a git folder is not (control= turns the writeback cache and passthrough off) | done: `overlay_snapshot.go:controlOption`, `folder.go:folderMountOptionsWith` | open: `folder_fuse.cpp:224 folder_mount_options` and its three argument builders (`folder_tick.cpp`, `reaper.cpp:mount_of`, `folder_lifecycle.cpp:mount_request_of`) need the kind | `TestControlSocketIsTheOverlayKinds` |
-| 2 | Record: `snapshot` of the folder record, `dir` of its pending operation | done: `folder.go:folderRecord`, `folderPending` | open, **first**: `journal_folder.cpp:987` schema, reader, writer. Until then a C++ service that saves a record Go wrote drops `snapshot` | C++: extend the record round trip with a Go-written overlay record |
-| 3 | Snapshot job: remove unrecorded leftovers, `fuse-overlayfs --snapshot`, its JSON answer or its reason | done: `overlaySnapshotJob`, `askSnapshot`, `takeOverlaySnapshot` | open: job dispatch `commands.cpp:7286` | `TestOverlaySnapshotOfALiveWriterIsOneInstant`, `...FailuresCarryTheForksReason`, `...StateSettles`, `overlaydur_mapped_store_is_in` |
-| 4 | Schedule: the folder pass (60 s, and its kicks) snapshots an upper that changed | done: `overlayTick`, `folder_shadow.go:folderTickOne` | open: `overlay_folder.cpp:82`, `folder_tick.cpp:353` returns before the pass | `overlaydur_tick_snapshots_once`, `overlaydur_change_takes_another` |
-| 5 | Release, reap and `rm` delete the snapshot with the folder, under the `.remove` journal; no last snapshot is taken (R24) | done: `folder_shadow.go:removeFolder`, `overlay_snapshot.go:removeTree` | open: `folder_shadow.cpp:1444 remove_folder` | `overlaydur_release_deletes_all`, `overlaydur_remove_*` (4 kill points), `overlaydur_release_on_a_full_disk` |
-| 6 | Reaper: no work in the upper -> stopped, looked at again, removed; work -> kept, not unmounted | done: `overlayWork`, `overlayReap` | open: `reaper.cpp:285 overlay_clean`, `folder_reap_impl` | `TestOverlayWorkIsReadFromTheUpper`, `overlaydur_reaper` |
-| 7 | `folder ls`/`status` report `changes` (read from the upper at the request), `snapshot`, `snapshot_error`; `workspace rm` goes by `changes` | done: `overlayChangesOf`, `folder.go:folderView`, `printFolder`, `workspace_rm.go:workspaceFolderRetained` | open: `commands.cpp:3928` (folder view), the text form, the client's `rm` | `TestWorkspaceRmOfAnOverlayFolderGoesByItsChanges`, `overlaydur_ls_text`, `overlay_rm_guard_*`, `overlay_rm_discard_*` |
-| 8 | Store loss: new lowers of the pinned version, the upper by `restore=`; a surviving upper stays; no snapshot -> lost | done: `overlayRestoreLost`, `overlayRestoreJob` | open: `overlay_folder.cpp:84`, `folder_tick.cpp:136,320` (by reading: the recovery at 136 leaves the journal and reports success) | `overlaydur_restore_*` (whole and at the 3 kill points), `overlaydur_store_loss`, `overlaydur_no_snapshot_is_lost`, `overlaydur_killed_restore_job_then_lost` |
-| 9 | Ledger: the snapshot is booked like a shadow, at the upper's cap; both copies must fit beside `min_free_bytes` before a new one is made, else the old one stays and the failure is recorded | done: `folder_shadow.go:runFolderPass`, `overlaySnapshotJob` | open | `overlaydur_ledger_books_the_snapshot`, `overlaydur_no_room_*`, `TestOverlaySnapshotNeedsRoomForBothCopies` |
-| 10 | Go/C++ parity: record the Go answers of steps 3-8 on one fixture and compare | - | open | the recorders of `tests/record_folder_pass.py` and `tests/record_reaper_go.py` have no overlay folder |
+| 1 | The overlay tree is mounted with `control=<store>/control.sock`; a git folder is not (control= turns the writeback cache and passthrough off) | done: `overlay_snapshot.go:controlOption`, `folder.go:folderMountOptionsWith` | done: `folder_fuse.cpp:folder_mount_options`; every caller mounts by `folder_lifecycle.cpp:folder_mount_request` | `TestControlSocketIsTheOverlayKinds` |
+| 2 | Record: `snapshot` of the folder record, `dir` of its pending operation | done: `folder.go:folderRecord`, `folderPending` | done: `journal_folder.cpp` schema, reader, writer; `tests/formats/folder-record-overlay.golden` | C++: extend the record round trip with a Go-written overlay record |
+| 3 | Snapshot job: remove unrecorded leftovers, `fuse-overlayfs --snapshot`, its JSON answer or its reason | done: `overlaySnapshotJob`, `askSnapshot`, `takeOverlaySnapshot` | done: `overlay_snapshot.cpp:overlay_snapshot_job`, `ask_snapshot`, `take_overlay_snapshot`, dispatched in `commands.cpp` | `TestOverlaySnapshotOfALiveWriterIsOneInstant`, `...FailuresCarryTheForksReason`, `...StateSettles`, `overlaydur_mapped_store_is_in` |
+| 4 | Schedule: the folder pass (60 s, and its kicks) snapshots an upper that changed | done: `overlayTick`, `folder_shadow.go:folderTickOne` | done: `folder_tick.cpp:overlay_tick` | `overlaydur_tick_snapshots_once`, `overlaydur_change_takes_another` |
+| 5 | Release, reap and `rm` delete the snapshot with the folder, under the `.remove` journal; no last snapshot is taken (R24) | done: `folder_shadow.go:removeFolder`, `overlay_snapshot.go:removeTree` | done: `folder_shadow.cpp:remove_folder`, `overlay_snapshot.cpp:remove_client_tree` | `overlaydur_release_deletes_all`, `overlaydur_remove_*` (4 kill points), `overlaydur_release_on_a_full_disk` |
+| 6 | Reaper: no work in the upper -> stopped, looked at again, removed; work -> kept, not unmounted | done: `overlayWork`, `overlayReap` | done: `overlay_snapshot.cpp:overlay_work`, `reaper.cpp:overlay_reap` | `TestOverlayWorkIsReadFromTheUpper`, `overlaydur_reaper` |
+| 7 | `folder ls`/`status` report `changes` (read from the upper at the request), `snapshot`, `snapshot_error`; `workspace rm` goes by `changes` | done: `overlayChangesOf`, `folder.go:folderView`, `printFolder`, `workspace_rm.go:workspaceFolderRetained` | done: `commands.cpp` (view and text), `client_main.cpp` (`rm`; cases `rm-changes-*` of `wscli-go.golden.json`) | `TestWorkspaceRmOfAnOverlayFolderGoesByItsChanges`, `overlaydur_ls_text`, `overlay_rm_guard_*`, `overlay_rm_discard_*` |
+| 8 | Store loss: new lowers of the pinned version, the upper by `restore=`; a surviving upper stays; no snapshot -> lost | done: `overlayRestoreLost`, `overlayRestoreJob` | done: `overlay_snapshot.cpp:overlay_restore_lost`, `overlay_restore_job`, `overlay_finish_restore` | `overlaydur_restore_*` (whole and at the 3 kill points), `overlaydur_store_loss`, `overlaydur_no_snapshot_is_lost`, `overlaydur_killed_restore_job_then_lost` |
+| 9 | Ledger: the snapshot is booked like a shadow, at the upper's cap; both copies must fit beside `min_free_bytes` before a new one is made, else the old one stays and the failure is recorded | done: `folder_shadow.go:runFolderPass`, `overlaySnapshotJob` | done: `space_loop.cpp:sync_folders`, `overlay_snapshot_job` | `overlaydur_ledger_books_the_snapshot`, `overlaydur_no_room_*`, `TestOverlaySnapshotNeedsRoomForBothCopies` |
+| 10 | Go/C++ parity: Go's answers recorded on one fixture and compared byte for byte | the recorder's source | done: `cpp/tests/goldens/overlay_snapshot_go.golden` | ctest `OverlaySnapshot.Golden`: `tests/record_overlay_snapshot.py` (51 cases, and the two programs in turns on one folder: neither takes a snapshot of a state the other recorded) |
 
 The `overlaydur_*` checks are `tests/folder_acceptance.py --only overlaydur`, the `overlay_rm_*` ones `tests/workspace_acceptance.py`
 (real daemon, real units, two users, real containers).
-C++ order: 2, 1, 3, 4, 5, 6+7, 8, 9, 10. R16 (no kept deviations) is broken between the landing of the Go part and step 10.
+`overlaydur` runs against either service: give it a `--tree` with the C++ `wscore_control` as `workspaced` and the Go
+`workspace` (the C++ client's `up` is not ported, so the `overlay_rm_*` checks with real containers run on Go only; the C++
+client's `rm` is compared with Go's recorded answers).
+
+### Port defects this found, fixed with it
+
+- The daemon died at an upper with a directory of mode 000: `std::filesystem::recursive_directory_iterator` throws from its
+  increment, and the folder pass measures every upper (`dir_bytes`, `walk_stamp`; `walk_dir.cpp` is Go's WalkDir).
+- A created folder's ledger booking was never freed: requests, start and the folder pass each counted booking ids of their
+  own (`space_ledger.hpp:next_id`).
+- `readonly_plugin_timeout_seconds` 0 means 10 s; three commands used it as 0 s and could not reach the snapshotter.
+- A mount made `<store>/upper` when it was missing, so a lost store came back as an empty folder.
+- `owner_uid`, `bytes`, `cap`, `clean` and `ignored_work` of the release's and shadows' audit lines were JSON strings.
+- A release of an overlay folder did not stop its unit; the testhooks build had no JOB_GATE.
 
 ## Ruling R24
 

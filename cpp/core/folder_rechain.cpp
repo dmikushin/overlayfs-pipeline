@@ -697,7 +697,7 @@ std::expected<Plan, IoError> load_plan(const std::string &path) {
 std::expected<void, IoError> empty_dir(const std::string &dir) {
     const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        return std::unexpected(fail(errno, "empty " + dir + ": the directory cannot be opened"));
+        return std::unexpected(fail(errno, go_path_error("open", dir, errno))); // os.ReadDir's
     }
     DIR *listing = ::fdopendir(fd);
     if (listing == nullptr) {

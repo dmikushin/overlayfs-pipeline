@@ -183,6 +183,7 @@ json::Value pending_json(const FolderPending &p) {
     put_string(f, "base", p.base, true);
     put_string(f, "old_base", p.old_base, true);
     put_strings(f, "new_lowers", p.new_lowers, true);
+    put_string(f, "dir", p.dir, true);
     return json::Value::object(std::move(f));
 }
 
@@ -325,6 +326,12 @@ json::Value record_json(const FolderRecord &r) {
     if (r.restored) {
         f.emplace_back("restored", restored_json(*r.restored));
     }
+    if (r.snapshot) {
+        f.emplace_back("snapshot", folder_snapshot_json(*r.snapshot));
+    }
+    if (r.snapshot_error) {
+        f.emplace_back("snapshot_error", folder_snapshot_error_json(*r.snapshot_error));
+    }
     if (r.lease) {
         f.emplace_back("lease", lease_json(*r.lease));
     }
@@ -343,7 +350,8 @@ std::expected<FolderPending, IoError> pending_from(const json::Value &obj, std::
     auto base = take_string(obj, "base", path);
     auto old_base = take_string(obj, "old_base", path);
     auto new_lowers = take_strings(obj, "new_lowers", path);
-    if (!op || !paths || !base || !old_base || !new_lowers) {
+    auto dir = take_string(obj, "dir", path);
+    if (!op || !paths || !base || !old_base || !new_lowers || !dir) {
         return bad(path, "pending");
     }
     p.op = std::move(*op);
@@ -351,7 +359,43 @@ std::expected<FolderPending, IoError> pending_from(const json::Value &obj, std::
     p.base = std::move(*base);
     p.old_base = std::move(*old_base);
     p.new_lowers = std::move(*new_lowers);
+    p.dir = std::move(*dir);
     return p;
+}
+
+std::expected<FolderSnapshot, IoError> snapshot_from(const json::Value &obj, std::string_view path) {
+    FolderSnapshot p;
+    auto dir = take_string(obj, "dir", path);
+    auto taken = take_string(obj, "taken", path);
+    auto state = take_string(obj, "state", path);
+    auto entries = take_uint(obj, "entries", path);
+    auto copied = take_uint(obj, "copied_bytes", path);
+    auto reflinked = take_uint(obj, "reflinked_bytes", path);
+    auto paused = take_int(obj, "paused_us", path);
+    auto mapped = take_bool(obj, "mapped_flushed", path);
+    auto sockets = take_strings(obj, "sockets", path);
+    if (!dir || !taken || !state || !entries || !copied || !reflinked || !paused || !mapped || !sockets) {
+        return bad(path, "snapshot");
+    }
+    p.dir = std::move(*dir);
+    p.taken = std::move(*taken);
+    p.state = std::move(*state);
+    p.entries = *entries;
+    p.copied_bytes = *copied;
+    p.reflinked_bytes = *reflinked;
+    p.paused_us = *paused;
+    p.mapped_flushed = *mapped;
+    p.sockets = std::move(*sockets);
+    return p;
+}
+
+std::expected<FolderSnapshotError, IoError> snapshot_error_from(const json::Value &obj, std::string_view path) {
+    auto at = take_string(obj, "at", path);
+    auto reason = take_string(obj, "reason", path);
+    if (!at || !reason) {
+        return bad(path, "snapshot_error");
+    }
+    return FolderSnapshotError{std::move(*at), std::move(*reason)};
 }
 
 std::expected<FolderLost, IoError> lost_from(const json::Value &obj, std::string_view path) {
@@ -583,8 +627,10 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     auto pending = optional_object<FolderPending>(obj, "pending", path, pending_from);
     auto lost = optional_object<FolderLost>(obj, "lost", path, lost_from);
     auto restored = optional_object<FolderRestored>(obj, "restored", path, restored_from);
+    auto snapshot = optional_object<FolderSnapshot>(obj, "snapshot", path, snapshot_from);
+    auto snapshot_error = optional_object<FolderSnapshotError>(obj, "snapshot_error", path, snapshot_error_from);
     auto lease = optional_object<FolderLease>(obj, "lease", path, lease_from);
-    if (!pending || !lost || !restored || !lease) {
+    if (!pending || !lost || !restored || !snapshot || !snapshot_error || !lease) {
         return bad(path, "folder record");
     }
     const json::Value *git = field(obj, "git");
@@ -621,6 +667,8 @@ std::expected<FolderRecord, IoError> record_from(const json::Value &obj, std::st
     r.pending = std::move(*pending);
     r.lost = std::move(*lost);
     r.restored = std::move(*restored);
+    r.snapshot = std::move(*snapshot);
+    r.snapshot_error = std::move(*snapshot_error);
     r.lease = std::move(*lease);
     r.git = std::move(git_value);
     return r;
@@ -648,6 +696,24 @@ std::expected<FolderRecord, IoError> read_record(std::string_view path) {
 }
 
 } // namespace
+
+json::Value folder_snapshot_json(const FolderSnapshot &p) {
+    Fields f;
+    put_string(f, "dir", p.dir, false);
+    put_string(f, "taken", p.taken, false);
+    put_string(f, "state", p.state, false);
+    put_uint(f, "entries", p.entries, false);
+    put_uint(f, "copied_bytes", p.copied_bytes, false);
+    put_uint(f, "reflinked_bytes", p.reflinked_bytes, false);
+    put_int(f, "paused_us", p.paused_us, false);
+    put_bool(f, "mapped_flushed", p.mapped_flushed, false);
+    put_strings(f, "sockets", p.sockets, true);
+    return json::Value::object(std::move(f));
+}
+
+json::Value folder_snapshot_error_json(const FolderSnapshotError &p) {
+    return json::Value::object({{"at", json::Value::string(p.at)}, {"reason", json::Value::string(p.reason)}});
+}
 
 std::string folder_create_path(const Layout &layout, std::string_view id) {
     return folder_state_dir(layout) + "/" + std::string(id) + ".create";
@@ -929,8 +995,28 @@ const FolderFieldDef kFolderPendingFields[] = {
     {"base", FolderFieldKind::String, "string", nullptr},
     {"old_base", FolderFieldKind::String, "string", nullptr},
     {"new_lowers", FolderFieldKind::StringSlice, "[]string", nullptr},
+    {"dir", FolderFieldKind::String, "string", nullptr},
 };
-const FolderStruct kFolderPendingSchema{kFolderPendingFields, 5};
+const FolderStruct kFolderPendingSchema{kFolderPendingFields, 6};
+
+const FolderFieldDef kFolderSnapshotFields[] = {
+    {"dir", FolderFieldKind::String, "string", nullptr},
+    {"taken", FolderFieldKind::String, "string", nullptr},
+    {"state", FolderFieldKind::String, "string", nullptr},
+    {"entries", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"copied_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"reflinked_bytes", FolderFieldKind::Uint64, "uint64", nullptr},
+    {"paused_us", FolderFieldKind::Int, "int64", nullptr},
+    {"mapped_flushed", FolderFieldKind::Bool, "bool", nullptr},
+    {"sockets", FolderFieldKind::StringSlice, "[]string", nullptr},
+};
+const FolderStruct kFolderSnapshotSchema{kFolderSnapshotFields, 9};
+
+const FolderFieldDef kFolderSnapshotErrorFields[] = {
+    {"at", FolderFieldKind::String, "string", nullptr},
+    {"reason", FolderFieldKind::String, "string", nullptr},
+};
+const FolderStruct kFolderSnapshotErrorSchema{kFolderSnapshotErrorFields, 2};
 
 const FolderFieldDef kFolderLostFields[] = {
     {"at", FolderFieldKind::String, "string", nullptr},
@@ -1006,10 +1092,12 @@ const FolderFieldDef kFolderRecordFields[] = {
     {"pending", FolderFieldKind::Struct, "engine.folderPending", &kFolderPendingSchema},
     {"lost", FolderFieldKind::Struct, "engine.folderLost", &kFolderLostSchema},
     {"restored", FolderFieldKind::Struct, "engine.folderRestored", &kFolderRestoredSchema},
+    {"snapshot", FolderFieldKind::Struct, "engine.overlaySnapshot", &kFolderSnapshotSchema},
+    {"snapshot_error", FolderFieldKind::Struct, "engine.overlaySnapshotError", &kFolderSnapshotErrorSchema},
     {"lease", FolderFieldKind::Struct, "engine.folderLease", &kFolderLeaseSchema},
     {"git", FolderFieldKind::Struct, "engine.folderGit", &kFolderGitSchema},
 };
-const FolderStruct kFolderRecordSchema{kFolderRecordFields, 23};
+const FolderStruct kFolderRecordSchema{kFolderRecordFields, 25};
 
 std::string folder_json_value_word(const json::Value &value, bool number_with_text) {
     switch (value.kind()) {
