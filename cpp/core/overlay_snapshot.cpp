@@ -120,11 +120,15 @@ std::expected<void, IoError> remove_all_from(int parent, const std::string &base
     for (std::size_t got = kBatch; got == kBatch;) {
         const int fd = ::openat(parent, base.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
-            const int err = errno;
-            if (err == ENOENT) {
+            // rootOpenDir (os/root_unix.go): a symlink is an error of its own,
+            // for which the unlink's errno is given.
+            int err = errno == ENOTSUP ? ENOTDIR : errno;
+            char target = 0;
+            if ((err == ELOOP || err == ENOTDIR) && ::readlinkat(parent, base.c_str(), &target, 1) >= 0) {
+                err = unlink_error;
+            } else if (err == ENOENT) {
                 return {};
-            }
-            if (err == ENOTDIR || err == ELOOP) {
+            } else if (err == ENOTDIR) {
                 return path_error("unlinkat", shown, unlink_error);
             }
             first = path_error("openfdat", shown, err);

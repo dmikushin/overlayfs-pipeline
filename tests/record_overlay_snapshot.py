@@ -396,6 +396,15 @@ class Recorder:
         job("restore-work-stays", "", restore, after=[lambda: "work=%s" % sorted(p.name for p in (f.store("o") / "work" / "work").iterdir())])
         os.chmod(f.store("o") / "work" / "work" / "shut", 0o700)
 
+        for kind in ("file", "symlink"):  # in a directory that lets nothing go
+            shutil.rmtree(f.store("o") / "work" / "work")
+            (f.store("o") / "work" / "work").mkdir()
+            entry = f.store("o") / "work" / "work" / "x"
+            entry.write_text("") if kind == "file" else entry.symlink_to("nowhere")
+            os.chmod(f.store("o") / "work" / "work", 0o500)
+            job("restore-work-%s-stays" % kind, "", restore)
+            os.chmod(f.store("o") / "work" / "work", 0o700)
+
         # fusermount3 is the one $PATH names.
         tools, bare = self.out / "tools", self.out / "bare"
         for d in (tools, bare):

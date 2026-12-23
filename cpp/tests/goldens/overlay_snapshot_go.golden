@@ -508,6 +508,18 @@ stderr='time=<time> level=ERROR msg="openfdat <fixture>/root/folders/o/work/work
 audit=''
 work=['shut']
 
+[restore-work-file-stays]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="unlinkat <fixture>/root/folders/o/work/work/x: permission denied" component=workspaced exit=1\n'
+audit=''
+
+[restore-work-symlink-stays]
+exit=1
+stdout=''
+stderr='time=<time> level=ERROR msg="openfdat <fixture>/root/folders/o/work/work/x: permission denied" component=workspaced exit=1\n'
+audit=''
+
 [restore-unmount-from-path]
 exit=4
 stdout=''
