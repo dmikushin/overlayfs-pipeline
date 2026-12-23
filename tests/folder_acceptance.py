@@ -1353,6 +1353,23 @@ def b6life(e):
         print("b6life: picture after %s: %d paths %d mounts" % (step, len(p["paths"]), len(p["mounts"])), flush=True)
 
     snap("setup")
+    # A create killed after its first step: the picture of its journal, which a whole create does not leave.
+    # The binary is the kill scenarios', a testhooks build.
+    kdir = os.path.join(e.X, "killonce-b6")
+    e.root("install", "-d", "-m", "0700", "-o", SVC, kdir)
+    e.stop_daemon()
+    e.start_daemon(env=("BUILD_SNAPSHOTTER_TEST_KILL_AT=folder-create-journaled", "BUILD_SNAPSHOTTER_TEST_KILL_ONCE=" + kdir))
+    r = e.bs("folder", "create", "--project", "p", "--name", "b6k", "--json", check_rc=False)
+    snap("create-killed")
+    e.stop_daemon()
+    e.start_daemon()
+    journal = os.path.join(e.svc, "state", "folders", "b6k.create")
+    for _ in range(100):
+        if e.root("test", "-e", journal, check_rc=False).returncode != 0:
+            break
+        time.sleep(0.1)
+    check("b6life_create_journal_pictured", r.returncode != 0 and seen.get("state/folders/b6k.create") == "create-killed" and
+          e.root("test", "-e", journal, check_rc=False).returncode != 0, "rc=%d seen=%s" % (r.returncode, [p for p in seen if "b6k" in p]))
     f = create(e, "--name", "b6a")
     check("b6life_create_mounted", unit_active(e, "b6a") == "active", unit_active(e, "b6a"))
     snap("create")
@@ -1394,7 +1411,7 @@ def b6life(e):
     # Slice b6-leaks: nothing named by a released or reaped folder's id outlives it (its request list
     # state/folders/<id>.requests, its lock state/locks/folder-<id>, its shadow repository's
     # <id>.git.objects-lock were left before; forgetFolder and removeShadowRepo remove them).
-    left = sorted(p for p in final["paths"] if re.search(r"(^|[/.-])b6[ab]([./-]|$)", p))
+    left = sorted(p for p in final["paths"] if re.search(r"(^|[/.-])b6[abk]([./-]|$)", p))
     check("b6life_nothing_left_of_released_folders", not left, " ".join(left[:20]))
     # down -purge removes the folder-private directory projects/<p> (Config.folderPrivate), and refuses
     # while a folder of the project exists.
@@ -1648,7 +1665,7 @@ def overlay_durability(e):
         views = [l.split("\t")[0] for l in e.bs("list").stdout.splitlines() if l.startswith("folder-od1-")]
         journal = e.root("test", "-e", os.path.join(e.svc, "state", "folders", "od1.restore"), check_rc=False).returncode == 0
         check("overlaydur_restore_" + (point or "whole"), killed and got == want and t.get("action") == "restored" and
-              (v.get("restored") or {}).get("lost") and v.get("generation") == "od.1.dir-1" and not v.get("lost") and
+              (v.get("restored") or {}).get("lost") and (v.get("restored") or {}).get("shadow") and v.get("generation") == "od.1.dir-1" and not v.get("lost") and
               v.get("state") == "active" and len(views) == 1 and not journal,
               "killed=%s rc=%d entry=%r views=%s journal=%s state=%s want=%r got=%r err=%r" % (
                   killed, r.returncode, t, views, journal, v.get("state"), want, got, r.stderr[-900:]))
