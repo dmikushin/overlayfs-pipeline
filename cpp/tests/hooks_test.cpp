@@ -12,7 +12,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -127,6 +130,59 @@ TEST(Hooks, DiesBySignalOrExits137) {
     // signalled process.
     ws::test::Exec child(WS_SELF, {"--die", "step"}, {{"BUILD_SNAPSHOTTER_TEST_KILL_AT", "step"}});
     EXPECT_EQ(child.wait(), -SIGKILL);
+}
+
+// jobTrace and jobGate (hooks_test_build.go): the trace's two lines, and the
+// gated job's child, which SIGTERM does not end.
+TEST(Hooks, JobTraceAndStubbornChild) {
+    ws::test::TempDir dir;
+    const std::string hooks = dir.path() + "/test-hooks";
+    std::filesystem::create_directory(hooks);
+    const std::string config = dir.path() + "/config.json";
+    const auto put = [&](const char *name, const std::string &text) { std::ofstream(hooks + "/" + name) << text; };
+    put("gate", "");
+    put("JOB_TRACE", hooks + "/trace\n");
+    put("JOB_GATE", hooks + "/gate remove\n");
+    put("JOB_STUBBORN", "remove\n");
+    {
+        const ws::testhook::JobTrace trace(config, "f", "remove");
+        ws::testhook::job_gate(config, "snapshot");
+        EXPECT_FALSE(std::filesystem::exists(hooks + "/JOB_STUBBORN.pid"));
+        ws::testhook::job_gate(config, "remove");
+    }
+    pid_t child = 0;
+    std::ifstream(hooks + "/JOB_STUBBORN.pid") >> child;
+    ASSERT_GT(child, 1);
+    EXPECT_EQ(::getsid(child), child);
+    // Once it is sleep, its trap is set.
+    std::string comm;
+    for (int i = 0; i < 500 && comm != "sleep"; ++i) {
+        std::ifstream("/proc/" + std::to_string(child) + "/comm") >> comm;
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_EQ(comm, "sleep");
+    EXPECT_EQ(std::filesystem::read_symlink("/proc/" + std::to_string(child) + "/fd/1"), "/dev/null");
+    ::kill(child, SIGTERM);
+    ::kill(child, SIGINT);
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(::kill(child, 0), 0);
+    ::kill(child, SIGKILL);
+    // Reaped by the gate, so that a canceller does not take its zombie for a live child.
+    for (int i = 0; i < 500 && ::kill(child, 0) == 0; ++i) {
+        std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_EQ(::kill(child, 0), -1);
+
+    std::ifstream trace(hooks + "/trace");
+    for (const char *want : {"start", "end"}) {
+        std::string event, id, op;
+        long long pid = 0, at = 0;
+        trace >> event >> pid >> at >> id >> op;
+        EXPECT_EQ(event, want);
+        EXPECT_EQ(pid, ::getpid());
+        EXPECT_GT(at, 0);
+        EXPECT_EQ(id + " " + op, "f remove");
+    }
 }
 
 #else

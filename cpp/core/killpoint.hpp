@@ -102,8 +102,25 @@ bool snapserve_open_delay(std::string_view config_path, const std::function<bool
 
 /// jobGate (hooks_test_build.go): a folder job of operation OP waits for a
 /// shared flock on PATH while <dir of CONFIG_PATH>/test-hooks/JOB_GATE holds
-/// "PATH OP" and the harness holds the lock. The release does nothing.
+/// "PATH OP" and the harness holds the lock. While test-hooks/JOB_STUBBORN
+/// holds OP, the gated job first starts a child that ignores SIGTERM and
+/// writes its pid to test-hooks/JOB_STUBBORN.pid. The release does nothing.
 void job_gate(std::string_view config_path, std::string_view op);
+
+/// jobTrace: the constructor appends "start PID MONO_NS ID OP" to the file
+/// <dir of CONFIG_PATH>/test-hooks/JOB_TRACE names, the destructor the "end"
+/// line. The release does nothing.
+class JobTrace {
+public:
+    JobTrace(std::string_view config_path, std::string_view id, std::string_view op);
+    ~JobTrace();
+    JobTrace(const JobTrace &) = delete;
+    JobTrace &operator=(const JobTrace &) = delete;
+
+private:
+    std::string path_;
+    std::string what_;
+};
 
 } // namespace testhook
 } // namespace ws

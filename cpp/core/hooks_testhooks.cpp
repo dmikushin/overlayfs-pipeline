@@ -9,11 +9,14 @@
 // the drivers in integration_test.py run against the C++ binary unchanged.
 
 #include "core/killpoint.hpp"
+#include "core/path_util.hpp"
 
 #include <sys/file.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -156,15 +159,81 @@ bool snapserve_open_delay(std::string_view config_path, const std::function<bool
     return false;
 }
 
-void job_gate(std::string_view config_path, std::string_view op) {
-    const std::string path(config_path);
-    const std::size_t slash = path.rfind('/');
-    std::ifstream input((slash == std::string::npos ? "." : path.substr(0, slash)) + "/test-hooks/JOB_GATE");
-    std::string gate, gated;
-    if (!(input >> gate >> gated) || gated != op) {
+namespace {
+
+/// <dir of CONFIG_PATH>/test-hooks/NAME.
+std::string hook_file(std::string_view config_path, const char *name) {
+    const std::size_t slash = config_path.rfind('/');
+    return (slash == std::string_view::npos ? "." : std::string(config_path.substr(0, slash))) + "/test-hooks/" + name;
+}
+
+/// testHookFile: its text without the space around it, "" when there is none.
+std::string hook_text(std::string_view config_path, const char *name) {
+    std::ifstream input(hook_file(config_path, name));
+    return trim_space(std::string((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>()));
+}
+
+void trace_job(const std::string &path, const char *event, const std::string &what) {
+    struct timespec now {};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
         return;
     }
-    const int fd = ::open(gate.c_str(), O_RDONLY | O_CLOEXEC);
+    const std::string line = std::string(event) + " " + std::to_string(::getpid()) + " " +
+                             std::to_string(now.tv_sec * 1000000000LL + now.tv_nsec) + " " + what + "\n";
+    (void)!::write(fd, line.data(), line.size());
+    ::close(fd);
+}
+
+/// A child in a session of its own that does not end on SIGTERM or SIGINT; its
+/// stdin, stdout and stderr are /dev/null, as exec.Cmd's.
+pid_t start_stubborn_child() {
+    const pid_t child = ::fork();
+    if (child != 0) {
+        return child;
+    }
+    ::setsid();
+    sigset_t none;
+    ::sigemptyset(&none);
+    ::sigprocmask(SIG_SETMASK, &none, nullptr);
+    const int null = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+    for (int fd = 0; fd < 3; ++fd) {
+        ::dup2(null, fd);
+    }
+    ::execl("/bin/sh", "/bin/sh", "-c", "trap \"\" TERM INT; exec sleep 600", static_cast<char *>(nullptr));
+    ::_exit(127);
+}
+
+} // namespace
+
+JobTrace::JobTrace(std::string_view config_path, std::string_view id, std::string_view op)
+    : path_(hook_text(config_path, "JOB_TRACE")), what_(std::string(id) + " " + std::string(op)) {
+    if (!path_.empty()) {
+        trace_job(path_, "start", what_);
+    }
+}
+
+JobTrace::~JobTrace() {
+    if (!path_.empty()) {
+        trace_job(path_, "end", what_);
+    }
+}
+
+void job_gate(std::string_view config_path, std::string_view op) {
+    const std::string text = hook_text(config_path, "JOB_GATE");
+    const std::size_t space = text.find(' ');
+    if (space == 0 || space == std::string::npos || std::string_view(text).substr(space + 1) != op) {
+        return;
+    }
+    if (hook_text(config_path, "JOB_STUBBORN") == op) {
+        if (const pid_t child = start_stubborn_child(); child > 0) {
+            // Reaped as it ends, or the canceller finds its zombie and calls it alive.
+            std::thread([child] { (void)::waitpid(child, nullptr, 0); }).detach();
+            std::ofstream(hook_file(config_path, "JOB_STUBBORN.pid")) << child << "\n";
+        }
+    }
+    const int fd = ::open(text.substr(0, space).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return;
     }
