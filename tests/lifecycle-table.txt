@@ -336,3 +336,14 @@ backend/folders/*/upper.restore.partial/**	fork fuse-overlayfs (restore=)	with u
 # signed-by: Dario agent (reviewer SIGN126, subagent of a94bc19d64b2d82c2) 2026-12-23 6dfd4019
 # Slice MINOR (UNSIGNED: no signature above covers this row) added state/folders/*.create, the gap SIGN126 names; the
 # life of b6_lifecycle_table now holds a create killed at folder-create-journaled, whose picture needs the row.
+# Signed by the SIGN127 review (2026-12-23, main 549e4639 + this branch): 210 rows, no row changed by the signer.
+# Read against the code: state/folders/*.create, the one row new since SIGN126, and the three rows SIGN126 corrected.
+# Two things the .create row says loosely: the second write, with the base's generation, is an overlay folder's only
+# (pinOverlayFolder); and folderCreate removes the journal after the folder is mounted, later than the record is saved, so
+# a create killed between the two is undone, not kept. It also removes it when the store or the plugin's dial fails.
+# The other 206 rows were NOT re-read: they stand on the earlier signatures and their stated limits.
+# Run in a Debian 13 VM, fork eb5db98d: b6_lifecycle_table, whose life now pictures the .create row in a killed create;
+# folder_create_kill_points and overlay_folder_kill_points pass. That life is a git folder's: it pictures none of the 11
+# overlay snapshot rows, which stand on SIGN126's pictures at 6dfd4019; those were not taken again.
+# The digest covers the text of the rows, not the code they describe: a change of the code leaves this signature valid.
+# signed-by: Dario agent (reviewer SIGN127, subagent of a94bc19d64b2d82c2) 2026-12-23 549e4639 rows=210 sha256=5ad90e83e905
