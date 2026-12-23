@@ -176,10 +176,11 @@ def record(side, binary, output, outside_scope=False):
         config, started, invoked, children = make_fixture(work)
         pidfile = work / "job.pid"
         unit = f"folderjob-sigterm-{uuid.uuid4().hex[:12]}"
-        shell_pid = "$$" if outside_scope else "$$$$"
-        wrapper = ["sh", "-c", f"printf '%s\\n' \"{shell_pid}\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
+        wrapper = ["sh", "-c", "printf '%s\\n' \"$$\" > \"$1\"; shift; exec \"$@\"", "sh", str(pidfile),
                    str(binary), "folder-job", "-config", str(config), "-id", "fj"]
         command = wrapper if outside_scope else ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
+                                                   # systemd 261 turns $$ into $ in a scope's command, 257 does not.
+                                                   "--expand-environment=no",
                                                    "-p", "Delegate=yes", *wrapper]
         env = os.environ | {"FOLDERJOB_STARTED": str(started), "FOLDERJOB_CHILDREN": str(children)}
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)

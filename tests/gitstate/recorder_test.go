@@ -24,6 +24,8 @@ func TestFolderShadowJobRecordDifferential(t *testing.T) {
 			if err != nil { t.Fatal(err) }
 			var r folderRecord
 			if err := json.Unmarshal(data, &r); err != nil { t.Fatal(err) }
+			// The job unmounts lazily and its daemon ends later than the job: TestMain fails a run that leaves one.
+			testOwnFuse(t, d)
 			oldOut := os.Stdout
 			read, write, err := os.Pipe()
 			if err != nil { t.Fatal(err) }
