@@ -1303,14 +1303,7 @@ std::expected<std::vector<std::string>, IoError> touch_upper_files(const std::st
 }
 
 std::expected<void, IoError> unmount_quiet(const std::string &path) {
-    const char *helper = "/usr/bin/fusermount3";
-    if (::access(helper, X_OK) != 0) {
-        helper = "/usr/bin/fusermount";
-    }
-    auto ran = spawn_scrubbed({helper, "-u", "-z", path});
-    if (!ran) {
-        return {};
-    }
+    (void)run_session_command({"fusermount3", "-u", "-z", path});
     return {};
 }
 

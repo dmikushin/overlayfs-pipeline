@@ -43,7 +43,7 @@ class Fixture:
     """One service's directories, with its records written by hand."""
 
     def __init__(self, out, name, fuse, project="", **config):
-        self.base = out / name
+        self.out, self.base = out, out / name
         shutil.rmtree(self.base, ignore_errors=True)
         # The units of a service are named by the directory of its control socket.
         self.service = "ovsnap%d%s" % (os.getpid(), name)
@@ -95,9 +95,9 @@ class Fixture:
     def snapshots(self, fid):
         return self.base / "private" / "p" / "snapshots" / fid
 
-    def run(self, binary, *argv):
+    def run(self, binary, *argv, env=None):
         return subprocess.run([str(binary), argv[0], "-config", str(self.config), *argv[1:]], text=True, capture_output=True, cwd="/",
-                              errors="surrogateescape")
+                              errors="surrogateescape", env=os.environ | (env or {}))
 
     def mount(self, binary, fid):
         r = self.run(binary, "folder-mount", "-id", fid)
@@ -128,7 +128,7 @@ class Fixture:
                 os.kill(pid, signal.SIGKILL)
 
     def clean(self, text):
-        text = text.replace(str(self.base), "<fixture>").replace(self.service, "<service>")
+        text = text.replace(str(self.base), "<fixture>").replace(self.service, "<service>").replace(str(self.out), "<out>")
         for pat, to in (
                 (r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", "<time>"),
                 (r"\b(request|invocation)=[0-9a-f]+", r"\1=<id>"), (r'"(request|invocation)":"[0-9a-f]+"', r'"\1":"<id>"'),
@@ -179,8 +179,8 @@ class Recorder:
     def note(self, name, *lines):
         self.lines += ["[%s]" % name, *lines, ""]
 
-    def step(self, f, name, *argv, after=()):
-        r = f.run(self.binary, *argv)
+    def step(self, f, name, *argv, after=(), env=None):
+        r = f.run(self.binary, *argv, env=env)
         self.note(name, "exit=%d" % r.returncode, "stdout=" + ascii(f.clean(r.stdout)), "stderr=" + ascii(f.clean(r.stderr)),
                   "audit=" + ascii(f.clean(f.audit())), *(f.clean(a() if callable(a) else a) for a in after))
         return r
@@ -346,6 +346,74 @@ class Recorder:
         subprocess.run(["chmod", "0", str(f.store("o") / "upper" / "shut")], check=True)
         job("job-remove", {"op": "remove"}, after=[lambda: "store=%s" % f.store("o").exists()])
 
+    def answers(self):
+        """The snapshot and restore jobs with a fork that answers what the case says, or does not start."""
+        shim = self.out / "answer-shim"
+        shim.write_text('#!/bin/sh\n. "$0.do"\n')
+        shim.chmod(0o755)
+        f = self.fixture("a", fuse=shim)
+        r = f.record("o")
+        snaps = f.snapshots("o")
+        config = json.loads(f.config.read_text())
+
+        def job(name, do, pending=None, env=None, after=()):
+            pathlib.Path(str(shim) + ".do").write_text(do + "\n")
+            f.path("o").write_text(json.dumps({**r, "pending": pending or {"op": "snapshot", "dir": str(snaps / "1")}}) + "\n")
+            self.step(f, name, "folder-job", "-id", "o", env=env, after=after)
+
+        for name, answer in (
+                ("null", "null"), ("array", "[]"), ("nothing", ""), ("cut", '{"ok":true'), ("fraction", '{"ok":true,"entries":1.5}'),
+                ("negative", '{"ok":true,"copied_bytes":-1}'), ("text-number", '{"ok":true,"paused_us":"1"}'), ("ok-number", '{"ok":1}'),
+                ("socket-number", '{"ok":true,"sockets":[1]}'), ("null-fields", '{"ok":true,"entries":null,"sockets":[null]}'),
+                ("other-case", '{"OK":true}'), ("refusal", '{"ok":false,"error":"why"}')):
+            job("answer-" + name, "echo '%s'; echo said >&2" % answer)
+        job("answer-then-failure", "echo '{\"ok\":true}'; echo said >&2; exit 3")
+        job("answer-killed", "kill -KILL $$")
+        for name, fuse in (("missing", self.out / "no-such-fork"), ("not-executable", f.config)):
+            f.config.write_text(json.dumps({**config, "fuse_overlayfs": str(fuse)}) + "\n")
+            job("client-" + name, "")
+            shutil.rmtree(f.store("o") / "upper")
+            job("restore-client-" + name, "", {"op": "restore", "dir": str(snaps / "x")})
+            shutil.rmtree(f.store("o") / "upper.restore")
+            (f.store("o") / "upper").mkdir(mode=0o700)
+        f.config.write_text(json.dumps(config) + "\n")
+
+        # A pending snapshot whose directory is no absolute path: nothing beside it, the working directory, is touched.
+        job("snapshot-unnamed", "echo '{\"ok\":true}'", {"op": "snapshot"})
+        job("snapshot-relative", "echo '{\"ok\":true}'", {"op": "snapshot", "dir": "no-such-directory/1"})
+
+        # What cannot be removed: the first failure is named, and the rest goes all the same.
+        (snaps / "left" / "a").mkdir(parents=True)
+        (snaps / "left" / "b").write_text("")
+        os.chmod(snaps, 0o500)
+        job("snapshot-beside-one-that-stays", "echo '{\"ok\":true}'", after=[lambda: "left=%s" % sorted(p.name for p in (snaps / "left").iterdir())])
+        os.chmod(snaps, 0o700)
+        shutil.rmtree(f.store("o") / "upper")
+        (f.store("o") / "work" / "work" / "shut" / "in").mkdir(parents=True)
+        (f.store("o") / "work" / "work" / "z").write_text("")
+        os.chmod(f.store("o") / "work" / "work" / "shut", 0)
+        restore = {"op": "restore", "dir": str(snaps / "x")}
+        job("restore-work-stays", "", restore, after=[lambda: "work=%s" % sorted(p.name for p in (f.store("o") / "work" / "work").iterdir())])
+        os.chmod(f.store("o") / "work" / "work" / "shut", 0o700)
+
+        # fusermount3 is the one $PATH names.
+        tools, bare = self.out / "tools", self.out / "bare"
+        for d in (tools, bare):
+            d.mkdir()
+            (d / "setfacl").symlink_to(shutil.which("setfacl"))
+        (tools / "fusermount3").write_text('#!/bin/sh\necho "the PATH one: $1"\nexit 4\n')
+        (tools / "fusermount3").chmod(0o755)
+        job("restore-unmount-from-path", "", restore, env={"PATH": str(tools)})
+        job("restore-unmount-not-in-path", "", restore, env={"PATH": str(bare)})
+
+        # A number the job's client takes and its report, a float64 in between, does not hold.
+        g = self.fixture("b", project="folder:\n  idle_reap_hours: 0\n", fuse=shim)
+        g.record("o")
+        (g.store("o") / "upper" / "f").write_text("")
+        pathlib.Path(str(shim) + ".do").write_text("echo '{\"ok\":true,\"entries\":18446744073709551615}'\n")
+        self.step(g, "pass-report-out-of-range", "folder", "-op", "tick", "-id", "o", "-json", after=[
+            lambda: "record=" + json.dumps({k: g.load("o").get(k) for k in ("pending", "snapshot", "snapshot_error")})])
+
     def passes(self):
         f = self.fixture("t", project="folder:\n  idle_reap_hours: 0\n")
         f.record("o")
@@ -461,6 +529,17 @@ class Recorder:
             (mnt / "f").write_text("newer than the snapshot\n")
             f.path("o").write_text(json.dumps({**r, "lowers": [str(f.base / "no-such-layer")]}) + "\n")
             step("service-layers-restored", "o", "-op", "tick", "-id", "o", "-json")
+            # A restore killed after its journal was written, before its record was saved: what was lost is still said.
+            subprocess.run(["chmod", "-R", "u+rwx", str(f.store("o"))], check=True)
+            f.stop()
+            subprocess.run(["systemctl", "--user", "stop", f.service + "-folder@o.service"])
+            shutil.rmtree(f.store("o"))
+            step("service-restored-again", "o", "-op", "tick", "-id", "o", "-json")
+            subprocess.run(["systemctl", "--user", "stop", f.service + "-folder@o.service"])
+            r = f.load("o")
+            f.path("o").write_text(json.dumps({**r, "restored": None, "pending": {"op": "restore", "dir": r["snapshot"]["dir"]}}) + "\n")
+            (f.state / "folders" / "o.restore").write_text(json.dumps({"why": "a loss", "restored": r["restored"]}) + "\n")
+            step("service-restore-killed-before-its-record", "o", "-op", "recover", "-id", "o")
             # A restore killed after its record was saved.
             subprocess.run(["systemctl", "--user", "stop", f.service + "-folder@o.service"])
             r = f.load("o")
@@ -468,6 +547,12 @@ class Recorder:
             (f.state / "folders" / "o.restore").write_text(json.dumps({"why": "a loss", "restored": r["restored"]}) + "\n")
             step("service-restore-finished-from-its-journal", "o", "-op", "recover", "-id", "o")
             step("service-released", "o", "-op", "release", "-id", "o")
+            # A step after the record's removal fails: the journal stays, and the recovery finishes.
+            f.record("last")
+            (f.state / "folders" / "last.requests" / "x").mkdir(parents=True)
+            step("service-release-fails-last", "last", "-op", "release", "-id", "last")
+            shutil.rmtree(f.state / "folders" / "last.requests")
+            step("service-release-recovered", "last", "-op", "recover", "-id", "last")
             (f.base / "projects" / "p.json").write_text((f.base / "projects" / "p.json").read_text().replace(
                 "idle_reap_hours: 0", "idle_reap_hours: 0.0000001"))
             f.record("idle", build_dirs=["build"])
@@ -521,6 +606,7 @@ def main():
         x.views()
         x.options()
         x.jobs()
+        x.answers()
         x.passes()
         x.service()
         if a.binary:

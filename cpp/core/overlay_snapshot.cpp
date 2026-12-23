@@ -2,6 +2,7 @@
 
 #include "core/overlay_snapshot.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -50,14 +51,34 @@ std::unexpected<IoError> path_error(const char *op, const std::string &path, int
     return fail(err, go_path_error(op, path, err));
 }
 
+/// An error that wraps a finished command's: its exit code is the job's (Go's
+/// *exec.ExitError in the chain).
+std::unexpected<IoError> command_error(const SpawnResult &ran, std::string text) {
+    IoError out(EIO, std::move(text));
+    if (ran.exit_code > 0) {
+        out.exit_code = ran.exit_code;
+    }
+    return std::unexpected(std::move(out));
+}
+
 /// os.Stat(PATH) == nil.
 bool exists(const std::string &path) {
     struct stat st {};
     return ::stat(path.c_str(), &st) == 0;
 }
 
-std::string dir_of(const std::string &path) { return std::filesystem::path(path).parent_path().string(); }
-std::string base_of(const std::string &path) { return std::filesystem::path(path).filename().string(); }
+/// filepath.Dir: "." for a path without a directory.
+std::string dir_of(const std::string &path) { return clean_path(path.substr(0, path.rfind('/') + 1)); }
+/// filepath.Base.
+std::string base_of(std::string path) {
+    if (path.empty()) {
+        return ".";
+    }
+    while (!path.empty() && path.back() == '/') {
+        path.pop_back();
+    }
+    return path.empty() ? "/" : path.substr(path.rfind('/') + 1);
+}
 
 /// time.Now().UTC().Format(time.RFC3339), or RFC3339Nano with its trailing
 /// zeros cut.
@@ -83,34 +104,111 @@ std::string octal(uint32_t value) {
     return std::string(buf, static_cast<std::size_t>(std::snprintf(buf, sizeof buf, "%o", value)));
 }
 
-/// os.RemoveAll. The entry an error names is the one that could not go.
-std::expected<void, IoError> remove_all(const std::string &path) {
-    struct stat st {};
-    if (::lstat(path.c_str(), &st) != 0) {
-        if (errno == ENOENT || errno == ENOTDIR) {
-            return {};
-        }
-        return path_error("unlinkat", path, errno);
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        if (::unlink(path.c_str()) != 0 && errno != ENOENT) {
-            return path_error("unlinkat", path, errno);
-        }
+/// removeAllFrom (os/removeall_at.go): the entry BASE of the directory PARENT.
+/// SHOWN is the path an error names. The rest is removed after an error, and
+/// the first one is returned.
+std::expected<void, IoError> remove_all_from(int parent, const std::string &base, const std::string &shown) {
+    if (::unlinkat(parent, base.c_str(), 0) == 0 || errno == ENOENT) {
         return {};
     }
-    auto names = read_names(path);
-    if (!names) {
-        return path_error("openfdat", path, names.error());
+    const int unlink_error = errno;
+    if (unlink_error != EISDIR && unlink_error != EPERM && unlink_error != EACCES) {
+        return path_error("unlinkat", shown, unlink_error);
     }
-    for (const std::string &name : *names) {
-        if (auto removed = remove_all(join_path(path, name)); !removed) {
-            return removed;
+    constexpr std::size_t kBatch = 1024;
+    std::expected<void, IoError> first{};
+    for (std::size_t got = kBatch; got == kBatch;) {
+        const int fd = ::openat(parent, base.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            const int err = errno;
+            if (err == ENOENT) {
+                return {};
+            }
+            if (err == ENOTDIR || err == ELOOP) {
+                return path_error("unlinkat", shown, unlink_error);
+            }
+            first = path_error("openfdat", shown, err);
+            break;
         }
+        DIR *dir = ::fdopendir(fd);
+        if (dir == nullptr) {
+            const int err = errno;
+            ::close(fd);
+            return path_error("readdirnames", shown, err);
+        }
+        // A batch of names, then their removal: the directory is read again
+        // from its start once something in it is gone.
+        std::size_t failed = kBatch;
+        while (failed == kBatch) {
+            std::vector<std::string> names;
+            errno = 0;
+            while (names.size() < kBatch) {
+                const dirent *entry = ::readdir(dir);
+                if (entry == nullptr) {
+                    break;
+                }
+                const std::string_view name(entry->d_name);
+                if (name != "." && name != "..") {
+                    names.emplace_back(name);
+                }
+            }
+            if (const int err = errno; names.empty() && err != 0) {
+                ::closedir(dir);
+                if (err == ENOENT) {
+                    return {};
+                }
+                return path_error("readdirnames", shown, err);
+            }
+            got = names.size();
+            failed = 0;
+            for (const std::string &name : names) {
+                if (auto removed = remove_all_from(::dirfd(dir), name, shown + "/" + name); !removed) {
+                    ++failed;
+                    if (first) {
+                        first = removed;
+                    }
+                }
+            }
+        }
+        ::closedir(dir);
     }
-    if (::rmdir(path.c_str()) != 0 && errno != ENOENT) {
-        return path_error("unlinkat", path, errno);
+    if (::unlinkat(parent, base.c_str(), AT_REMOVEDIR) == 0 || errno == ENOENT) {
+        return {};
     }
-    return {};
+    const int err = errno;
+    return first ? path_error("unlinkat", shown, err) : first;
+}
+
+/// os.RemoveAll, with its errors.
+std::expected<void, IoError> remove_all(const std::string &path) {
+    if (path.empty()) {
+        return {};
+    }
+    if (path == "." || path.ends_with("/.")) {
+        return path_error("RemoveAll", path, EINVAL);
+    }
+    if (::unlink(path.c_str()) == 0 || errno == ENOENT || ::rmdir(path.c_str()) == 0) {
+        return {};
+    }
+    std::string base = path;
+    while (base.size() > 1 && base.back() == '/') {
+        base.pop_back();
+    }
+    std::string parent = ".";
+    if (const std::size_t slash = base.rfind('/'); slash != std::string::npos) {
+        parent = base.substr(0, std::max<std::size_t>(slash, 1));
+        base = base.substr(slash + 1);
+    }
+    const int fd = ::open(parent.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return {};
+        }
+        return path_error("open", parent, errno);
+    }
+    auto removed = remove_all_from(fd, base, parent + "/" + base);
+    ::close(fd);
+    return removed;
 }
 
 std::expected<void, IoError> mkdir_ok(const std::string &path) {
@@ -118,16 +216,6 @@ std::expected<void, IoError> mkdir_ok(const std::string &path) {
         return path_error("mkdir", path, errno);
     }
     return {};
-}
-
-uint64_t uint_field(const json::Value &obj, std::string_view key) {
-    const json::Value *v = obj.field(key);
-    return v != nullptr && v->kind() == json::Value::Kind::Int ? std::strtoull(v->number_text().c_str(), nullptr, 10) : 0;
-}
-
-bool bool_field(const json::Value &obj, std::string_view key) {
-    const json::Value *v = obj.field(key);
-    return v != nullptr && v->kind() == json::Value::Kind::Bool && v->boolean();
 }
 
 /// strconv.Atoi of a snapshot's name.
@@ -234,6 +322,10 @@ std::expected<void, IoError> new_overlay_snapshot(LifecycleWorld &world, FolderR
     if (!report) {
         return std::unexpected(report.error());
     }
+    auto a = unmarshal_snapshot_answer(report->dump());
+    if (!a) {
+        return fail(EINVAL, "folder " + record.id + ": the snapshot job's report: " + a.error());
+    }
     FolderSnapshot taken_now;
     taken_now.dir = dir;
     taken_now.taken = taken;
@@ -244,18 +336,12 @@ std::expected<void, IoError> new_overlay_snapshot(LifecycleWorld &world, FolderR
     if (auto after = overlay_upper_state(upper_of(record)); after && after->loose == before->loose) {
         taken_now.state = after->full;
     }
-    if (report->is_object()) {
-        taken_now.entries = uint_field(*report, "entries");
-        taken_now.copied_bytes = uint_field(*report, "copied_bytes");
-        taken_now.reflinked_bytes = uint_field(*report, "reflinked_bytes");
-        taken_now.paused_us = static_cast<int64_t>(uint_field(*report, "paused_us"));
-        taken_now.mapped_flushed = bool_field(*report, "mapped_flushed");
-        if (const json::Value *sockets = report->field("sockets"); sockets != nullptr && sockets->is_array()) {
-            for (const json::Value &s : sockets->array()) {
-                taken_now.sockets.push_back(s.kind() == json::Value::Kind::String ? s.str() : std::string());
-            }
-        }
-    }
+    taken_now.entries = a->entries;
+    taken_now.copied_bytes = a->copied_bytes;
+    taken_now.reflinked_bytes = a->reflinked_bytes;
+    taken_now.paused_us = a->paused_us;
+    taken_now.mapped_flushed = a->mapped_flushed;
+    taken_now.sockets = a->sockets;
     record.snapshot = taken_now;
     if (auto saved = save_folder(world.layout, record); !saved) {
         return saved;
@@ -278,7 +364,7 @@ std::expected<void, IoError> new_overlay_snapshot(LifecycleWorld &world, FolderR
         {Attr::str("folder", record.id), Attr::str("project", record.project), Attr::str("dir", dir),
          Attr::uinteger("entries", taken_now.entries), Attr::uinteger("copied_bytes", taken_now.copied_bytes),
          Attr::uinteger("reflinked_bytes", taken_now.reflinked_bytes), Attr::integer("paused_us", taken_now.paused_us),
-         Attr::integer("total_us", static_cast<int64_t>(uint_field(*report, "total_us"))),
+         Attr::integer("total_us", a->total_us),
          Attr::integer("sockets", static_cast<int64_t>(taken_now.sockets.size()))});
     return {};
 }
@@ -387,6 +473,10 @@ std::expected<void, IoError> take_overlay_snapshot(LifecycleWorld &world, Folder
 std::expected<std::string, IoError> overlay_snapshot_job(const FolderRecord &record, const std::string &fuse_bin,
                                                          std::uint64_t min_free_bytes) {
     const std::string dir = record.pending ? record.pending->dir : std::string();
+    if (!dir.starts_with('/')) {
+        // Everything beside it is removed: never beside the working directory.
+        return fail(EINVAL, "folder " + record.id + ": the pending snapshot names no absolute directory: " + go_quote(dir));
+    }
     const std::string base = dir_of(dir);
     if (auto made = mkdir_all_0700(base); !made) {
         return std::unexpected(made.error());
@@ -423,25 +513,23 @@ std::expected<std::string, IoError> overlay_snapshot_job(const FolderRecord &rec
 
 std::expected<std::string, IoError> ask_snapshot(const FolderRecord &record, const std::string &fuse_bin,
                                                  const std::string &dir) {
-    auto ran = spawn_scrubbed({fuse_bin, "--snapshot", control_socket(record), dir});
+    auto ran = run_session_command({fuse_bin, "--snapshot", control_socket(record), dir});
     if (!ran) {
         return std::unexpected(ran.error());
     }
     const std::string said = trim_space(ran->err);
-    const std::string status = ran->exit_code == 0 ? "<nil>" : go_exit_text(ran->exit_code);
-    auto answer = json::parse(ran->out);
-    if (!answer || !answer->is_object()) {
+    const std::string failed = go_run_error(*ran);
+    auto a = unmarshal_snapshot_answer(ran->out);
+    if (!a) {
         return fail(EIO, "folder " + record.id + ": its daemon gave no answer to the snapshot request on " +
-                             control_socket(record) + " (" + status + "): " + said);
+                             control_socket(record) + " (" + (failed.empty() ? "<nil>" : failed) + "): " + said);
     }
-    if (!bool_field(*answer, "ok")) {
-        const json::Value *why = answer->field("error");
-        return fail(EIO, "folder " + record.id + ": its daemon could not snapshot the upper: " +
-                             (why != nullptr && why->kind() == json::Value::Kind::String ? why->str() : std::string()));
+    if (!a->ok) {
+        return fail(EIO, "folder " + record.id + ": its daemon could not snapshot the upper: " + a->error);
     }
-    if (ran->exit_code != 0) {
-        return fail(EIO, "folder " + record.id + ": the snapshot client reported success and failed: " + status + ": " +
-                             said);
+    if (!failed.empty()) {
+        return command_error(*ran, "folder " + record.id + ": the snapshot client reported success and failed: " +
+                                       failed + ": " + said);
     }
     return ran->out;
 }
@@ -466,9 +554,7 @@ std::expected<std::vector<std::string>, IoError> overlay_work(const FolderRecord
         const Walk below = e.is_dir ? Walk::SkipDir : Walk::Continue;
         bool white = std::string_view(e.name).starts_with(kWhiteoutPrefix);
         if (white) {
-            const std::string parent = dir_of(rel);
-            const std::string gone = e.name.substr(kWhiteoutPrefix.size());
-            rel = parent.empty() ? gone : join_path(parent, gone);
+            rel = clean_path(dir_of(rel) + "/" + e.name.substr(kWhiteoutPrefix.size()));
         }
         white = white || (S_ISCHR(st.st_mode) && st.st_rdev == 0);
         if (under_build_dir(rel, record.build_dirs)) {
@@ -621,12 +707,14 @@ std::expected<OverlayRestored, IoError> overlay_restore_lost(LifecycleWorld &wor
         restored.kept = {"every change as of the snapshot of " + s.taken};
         restored.lost = {"changes made after the snapshot of " + s.taken, "the trash"};
     }
+    // The journal before the record: a kill between them leaves the restore
+    // pending, and its rerun names the snapshot (see Go).
+    if (auto wrote = write_folder_restore_journal(world.layout, record.id, {why, restored}); !wrote) {
+        return std::unexpected(wrote.error());
+    }
     record.pending.reset();
     if (auto saved = save_folder(world.layout, record); !saved) {
         return std::unexpected(saved.error());
-    }
-    if (auto wrote = write_folder_restore_journal(world.layout, record.id, {why, restored}); !wrote) {
-        return std::unexpected(wrote.error());
     }
     WS_KILL_POINT("folder-restore-recorded");
     if (auto finished = overlay_finish_restore(world, record, restored); !finished) {
@@ -687,20 +775,20 @@ std::expected<void, IoError> overlay_restore_job(const FolderRecord &record, con
         }
         opts += ",upperdir=" + upper + ",workdir=" + work + ",restore=" + from;
         const std::string what = "folder " + record.id + ": restore its upper from " + from + ": ";
-        auto mounted = spawn_scrubbed({fuse_bin, "-o", opts, mnt});
+        auto mounted = run_session_command({fuse_bin, "-o", opts, mnt}, true);
         if (!mounted) {
             return wrap(what, mounted.error());
         }
-        if (mounted->exit_code != 0) {
-            return fail(EIO, what + go_exit_text(mounted->exit_code) + ": " + trim_space(mounted->out + mounted->err));
+        if (const std::string failed = go_run_error(*mounted); !failed.empty()) {
+            return command_error(*mounted, what + failed + ": " + trim_space(mounted->out));
         }
-        auto unmounted = spawn_scrubbed({"/usr/bin/fusermount3", "-u", mnt});
+        auto unmounted = run_session_command({"fusermount3", "-u", mnt}, true);
         if (!unmounted) {
             return wrap("folder " + record.id + ": unmount " + mnt + ": ", unmounted.error());
         }
-        if (unmounted->exit_code != 0) {
-            return fail(EIO, "folder " + record.id + ": unmount " + mnt + ": " + go_exit_text(unmounted->exit_code) + ": " +
-                                 trim_space(unmounted->out + unmounted->err));
+        if (const std::string failed = go_run_error(*unmounted); !failed.empty()) {
+            return command_error(*unmounted, "folder " + record.id + ": unmount " + mnt + ": " + failed + ": " +
+                                                 trim_space(unmounted->out));
         }
         if (::rename(upper.c_str(), upper_of(record).c_str()) != 0) {
             return fail(errno, "rename " + upper + " " + upper_of(record) + ": " + go_errno_text(errno));

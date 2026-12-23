@@ -52,6 +52,21 @@ struct FolderSnapshot {
     bool operator==(const FolderSnapshot &) const = default;
 };
 
+/// snapshotAnswer: the JSON line `fuse-overlayfs --snapshot` prints.
+struct SnapshotAnswer {
+    bool ok = false;
+    std::string error;
+    uint64_t entries = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t reflinked_bytes = 0;
+    int64_t paused_us = 0;
+    int64_t total_us = 0;
+    bool mapped_flushed = false;
+    std::vector<std::string> sockets;
+};
+/// json.Unmarshal into it; the error is encoding/json's text.
+std::expected<SnapshotAnswer, std::string> unmarshal_snapshot_answer(std::string_view bytes);
+
 /// overlaySnapshotError: the last snapshot's failure, until one succeeds.
 struct FolderSnapshotError {
     std::string at;

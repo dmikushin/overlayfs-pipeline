@@ -122,6 +122,7 @@ struct SpawnResult {
     int exit_code = 0; ///< 0-255, or -signal if the child died by a signal
     std::string out;
     std::string err;
+    std::string start_error; ///< run_session_command: why it did not start, as exec.Cmd.Start says it
 };
 
 /// fork+exec ARGV with scrub_env of this process's environment (folderMount's
@@ -130,6 +131,16 @@ struct SpawnResult {
 /// Returns when the exec'd process exits. The fork daemonizes, so a successful
 /// mount is exit 0 of that parent, not of the daemon.
 std::expected<SpawnResult, IoError> spawn_scrubbed(const std::vector<std::string> &argv);
+
+/// Go's sessionCommand(ARGV...).Run() with cmd.Env = scrubEnv(os.Environ()):
+/// ARGV[0] without a slash is looked up in $PATH, the child has an empty stdin
+/// and this process's working directory. COMBINED: stderr goes into OUT, as
+/// CombinedOutput. A program that does not start is start_error, not an error
+/// of this call.
+std::expected<SpawnResult, IoError> run_session_command(const std::vector<std::string> &argv, bool combined = false);
+
+/// The error that Run returned, "" for nil.
+std::string go_run_error(const SpawnResult &ran);
 
 /// Pids that have PATH open (an fd whose target is that inode). This is how
 /// the live daemon is found: /proc/locks names the exited daemonize parent.
